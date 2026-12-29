@@ -174,14 +174,28 @@ class TestGateStateMachine(unittest.TestCase):
                 {"wave_id": "w80", "category": "kernel", "decision": "KILL", "metrics": {"dram_pin_pct": 82.0}},
                 {"wave_id": "w81", "category": "speculation", "decision": "KILL", "metrics": {"dram_pin_pct": 83.0}},
                 {"wave_id": "w82", "category": "cache", "decision": "KILL", "metrics": {"dram_pin_pct": 83.0}},
-            ]
+            ],
+            enforce_campaign_floor=False,
         )
         self.assertTrue(sat_kills["should_stop"])
 
         sat_dram = hg.evaluate_saturation(
-            [{"wave_id": "w83", "category": "memory", "decision": "KEEP", "metrics": {"dram_pin_pct": 93.4}}]
+            [{"wave_id": "w83", "category": "memory", "decision": "KEEP", "metrics": {"dram_pin_pct": 93.4}}],
+            enforce_campaign_floor=False,
         )
         self.assertTrue(sat_dram["should_stop"])
+
+        # Default strict floor blocks premature stop on 3 kills before 12 waves / 2.5 GPU hrs
+        blocked_early = hg.evaluate_saturation(
+            [
+                {"wave_id": "w01", "category": "kernel", "decision": "KILL", "metrics": {"dram_pin_pct": 82.0, "wave_active_gpu_hours": 0.2}},
+                {"wave_id": "w02", "category": "speculation", "decision": "KILL", "metrics": {"dram_pin_pct": 83.0, "wave_active_gpu_hours": 0.2}},
+                {"wave_id": "w03", "category": "cache", "decision": "KILL", "metrics": {"dram_pin_pct": 83.0, "wave_active_gpu_hours": 0.2}},
+            ]
+        )
+        self.assertFalse(blocked_early["should_stop"])
+        self.assertTrue(blocked_early["pivot_required"])
+        self.assertFalse(blocked_early["campaign_floor_met"])
 
 
 if __name__ == "__main__":

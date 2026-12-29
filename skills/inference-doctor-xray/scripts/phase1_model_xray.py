@@ -120,13 +120,16 @@ def compute_tensor_bytes(dims: List[int], ggml_type: int) -> Tuple[int, int, str
     nelements = 1
     for d in dims:
         nelements *= d
+    if ggml_type not in GGML_TYPES:
+        print(f"[Phase 1 WARN] Unknown GGML type ID {ggml_type} — assuming 2 B/elem.", file=sys.stderr)
     tname, blck, tsize = GGML_TYPES.get(ggml_type, (f"TYPE_{ggml_type}", 1, 2))
-    # GGML row-major layout aligns dims[0] to blck
-    if blck == 1:
+    # GGML row-major layout pads dims[0] per row to blck
+    if blck == 1 or not dims:
         nbytes = nelements * tsize
     else:
-        nblocks = math.ceil(nelements / blck)
-        nbytes = nblocks * tsize
+        row_elems = max(int(dims[0]), 1)
+        n_rows = nelements // row_elems if nelements % row_elems == 0 else math.ceil(nelements / row_elems)
+        nbytes = n_rows * math.ceil(row_elems / blck) * tsize
     return nelements, nbytes, tname
 
 
@@ -199,7 +202,18 @@ def analyze_gguf(
     ffn = int(_meta_get(meta, arch, "feed_forward_length", 0))
     n_head = int(_meta_get(meta, arch, "attention.head_count", 0))
     n_head_kv_raw = _meta_get(meta, arch, "attention.head_count_kv", n_head)
-    n_head_kv = int(n_head_kv_raw[0]) if isinstance(n_head_kv_raw, list) and n_head_kv_raw else int(n_head_kv_raw or 0)
+    if isinstance(n_head_kv_raw, list) and n_head_kv_raw:
+        n_head_kv = int(n_head_kv_raw[0])
+        n_head_kv_max = int(max(n_head_kv_raw))
+    else:
+        n_head_kv = int(n_head_kv_raw or 0)
+        n_head_kv_max = n_head_kv
+    head_dim_default = (embd // n_head) if n_head > 0 else 0
+    key_length = int(_meta_get(meta, arch, "attention.key_length", head_dim_default) or head_dim_default)
+    value_length = int(_meta_get(meta, arch, "attention.value_length", key_length) or key_length)
+    norm_eps = float(_meta_get(meta, arch, "attention.layer_norm_rms_epsilon", 0.0) or 0.0)
+    attn_softcap = float(_meta_get(meta, arch, "attention.logit_softcapping", 0.0) or 0.0)
+    rope_scaling_type = str(_meta_get(meta, arch, "rope.scaling.type", "none") or "none")
     ctx_len = int(_meta_get(meta, arch, "context_length", 0))
     swa_win = int(_meta_get(meta, arch, "attention.sliding_window", 0))
     softcap = float(_meta_get(meta, arch, "final_logit_softcapping", 0.0) or 0.0)
@@ -263,18 +277,28 @@ def analyze_gguf(
     for bucket in quant_hist.values():
         bucket["pct_bytes"] = round((bucket["bytes"] / total_bytes) * 100.0, 2) if total_bytes else 0.0
 
-    # Active bytes per token estimate:
-    # For dense models, every block weight + output head (or tied token_embd) is read once;
-    # for MoE, scale expert weights roughly by expert_used / expert_count.
+    # Active bytes (decode B=1) & exact active params (prefill excludes token_embd AND output.weight!):
+    # Explicitly exclude always-active shared experts & router gates from routed-expert scaling.
+    def _is_routed_expert_tensor(name: str) -> bool:
+        lo = name.lower()
+        if any(s in lo for s in ("shexp", "shared_expert", "shared", "gate_inp", "router")):
+            return False
+        return "_exps." in lo or ".experts." in lo or "exps" in lo
+
     tie_embd = output_head_bytes == 0
+    token_embd_params = sum(int(t["params"]) for t in tensors if str(t["name"]) == "token_embd.weight")
+    output_head_params = sum(int(t["params"]) for t in tensors if str(t["name"]) == "output.weight")
     if expert_count > 0 and expert_used > 0:
-        expert_bytes = sum(
-            int(t["bytes"]) for t in tensors if "exps" in str(t["name"]) or "expert" in str(t["name"])
-        )
-        non_expert_bytes = total_bytes - expert_bytes - (0 if tie_embd else token_embd_bytes)
-        active_bytes = int(non_expert_bytes + expert_bytes * (expert_used / expert_count))
+        routed_bytes = sum(int(t["bytes"]) for t in tensors if _is_routed_expert_tensor(str(t["name"])))
+        routed_params = sum(int(t["params"]) for t in tensors if _is_routed_expert_tensor(str(t["name"])))
+        non_expert_bytes = total_bytes - routed_bytes - (0 if tie_embd else token_embd_bytes)
+        non_expert_params_prefill = total_params - routed_params - token_embd_params - output_head_params
+        ratio = expert_used / expert_count
+        active_bytes = int(non_expert_bytes + routed_bytes * ratio)
+        active_params_prefill = int(non_expert_params_prefill + routed_params * ratio)
     else:
         active_bytes = total_bytes - (0 if tie_embd else token_embd_bytes)
+        active_params_prefill = total_params - token_embd_params - output_head_params
 
     effective_bpw = round((total_bytes * 8.0) / total_params, 3) if total_params else 0.0
 
@@ -318,6 +342,12 @@ def analyze_gguf(
             "feed_forward_length": ffn,
             "attention_head_count": n_head,
             "attention_head_count_kv": n_head_kv,
+            "attention_head_count_kv_max": n_head_kv_max,
+            "key_length": key_length,
+            "value_length": value_length,
+            "norm_eps": norm_eps,
+            "attn_logit_softcap": attn_softcap,
+            "rope_scaling_type": rope_scaling_type,
             "vocab_size": vocab_size,
             "context_length": ctx_len,
             "sliding_window": swa_win,
@@ -337,6 +367,8 @@ def analyze_gguf(
             "total_gib": round(total_bytes / (1024**3), 3),
             "effective_bpw": effective_bpw,
             "active_bytes_per_token_est": max(active_bytes, 1),
+            "active_bytes_decode_b1": max(active_bytes, 1),
+            "active_params_prefill": max(active_params_prefill, 1),
             "active_gib_per_token_est": round(active_bytes / (1024**3), 3),
             "token_embd_bytes": token_embd_bytes,
             "token_embd_type": token_embd_type,

@@ -1,6 +1,24 @@
-# Phase 2 — Multi-Agent Hand-in-Glove Stress-Test Planning & 5–15 Min Kill-Tests
+# Phase 2 — Custom-First Bare-Metal Pivot (2A), Multi-Agent Stress-Test (2B) & 5–15 Min Kill-Tests
 
-## 1. The 2-Round Blinded Cross-Interrogation Protocol
+## 0. Phase 2A — Custom Fused Bare-Metal Engine Bring-Up (Triggered by `check-route`)
+When `hillclimb_gate.py check-route` returns **`IMMEDIATE_CUSTOM_FUSED_ENGINE`** (`min(CCS_decode, CCS_prefill) < 65%`, written to `route_decision.json`), **do NOT burn waves tweaking stock CLI flags.** Execute four strict, time-boxed milestones (with a **`1.5×` slip fallback**: if any milestone exceeds `1.5×` its box, freeze and fall back to `HYBRID_CUSTOM_KERNELS` by injecting the passing kernel into the minimal host runtime):
+
+0. **Milestone 2A-0 — Fork-vs-Scratch Gate (`<= 15 min`):**
+   - Default to injecting custom fused kernels into a minimal runtime (`ggml`/`llama.cpp`, `SGLang`/`vLLM` C++ op, `MLX` Metal kernel). Go full scratch engine ONLY when runtime dispatch/scheduler overhead is measured **`> 15%` of step time**.
+1. **Milestone 2A-1 — Core Zero-Spill Kernel Kill-Tests (`<= 45 min`):**
+   - Build standalone rotating-buffer (`>= 4× MALL cliff`) kernels verified by `check_elf_spills.py` (`0` VGPR/SGPR/priv spills) and `max_abs_diff == 0.0` (or exact quant rounding tolerance):
+     - **Verify Matvec:** fused dequant + dot targeting `>= 90%` of Phase-0 M1 sustained DRAM `GB/s` across `B=1..B_tree`.
+     - **Prefill GEMM:** native `2×` precision-compatible ISA opcode (`iu8`/`fp8` WMMA/Tensor Core) — never detour to `0.5×` FP16!
+     - **Fused Attention:** FlashAttention-2 / SWA-aware decode & verify kernels keeping intermediates `< 1× MALL cliff`.
+   - Record each passing kernel kill-test in `waves_ledger.jsonl` before wiring the full model.
+2. **Milestone 2A-2 — Full-Layer Parity Lock (`<= 90 min`):**
+   - Assemble the full layer loop (all SWA + Global layers, exact `norm_eps`, RoPE type/scaling, `qk_norm`, `attn_logit_softcap`, final softcap, and norm order from `model_xray.json`).
+   - Binary-search mismatches layer-by-layer (`embed` -> `L0` -> `L_mid` -> `L_last` -> logits) against unmodified `w00_kld_ref.json` — verify **both** `B=1` AND multi-token (`B > 1`) parity (`cross_backend_parity: true`, `top1_match_pct == 100.0`, `kld <= 0.005` cross-backend or `0.0000` exact).
+   - **Never wire speculative decoding until greedy & `B > 1` target parity are locked.**
+3. **Milestone 2A-3a (`<= 45 min`) — Greedy + GPU Sampling + Verify:** Wire GPU-resident sampling/argmax (`D2H < 16 KB/step`) and `B > 1` verify loop; confirm exact greedy outputs.
+4. **Milestone 2A-3b (`<= 60–90 min`) — Drafter + Rejection + Prefix Cache:** Wire Phase 1.0 pre-trained drafter (or 1L scratch drafter if none exists), **statistical `T=1.0` rejection-sampler parity test** (matching target distribution + KV rollback), and explicit prefix caching (`cached_tokens > 0`). Benchmark honestly (`T=1.0`, `2×6`–`2×15` cold repeats, Normal strictly separated from Tool & Prefill), record `custom_engine_built: true` + `engine_name`, and transition into **Phase 2B** multi-wave hill-climbing (pruned `d2t/t2d` head, Sequoia tree verify, FP8/INT8 KV, micro-scheduling).
+
+## 1. The 2-Round Blinded Cross-Interrogation Protocol (Phase 2B)
 When designing a campaign roadmap or breaking a perceived plateau, dispatch 3–4 independent frontier reasoning agents/models:
 1. **Evidence-Only Packet:** Supply ONLY `SILICON_REPORT.md` (Phase 0), `MODEL_XRAY_DOSSIER.md` (Phase 1), and live `IE_SPEC_TIME` / per-op profiles. Strip prior folk narratives and assumptions.
 2. **Round 1 (Strictly Independent):** Each agent independently audits the top 10–12 bottleneck assumptions, derives ceilings from Phase-0 M1–M5 equations, identifies hidden engine bugs, and proposes levers with millisecond math.

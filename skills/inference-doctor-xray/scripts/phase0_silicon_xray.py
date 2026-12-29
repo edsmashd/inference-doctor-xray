@@ -2,21 +2,19 @@
 """phase0_silicon_xray.py — Phase 0 Bare-Metal Silicon X-Ray & Exact Roofline Calculator.
 
 Computes exact verified rooflines using the mandatory divisor-16 formula:
-    B_ridge(b) = (b * P_sust) / (16 * BW_sust)
+    B_ridge(b) = (b * P_sust * 1000) / (16 * BW_sust)
 
 Where:
     b       = bits per weight (e.g., 4.0, 4.5, 8.0, 16.0)
-    P_sust  = sustained post-soak TOPS/TFLOPS for the active opcode
+    P_sust  = sustained post-soak TOPS/TFLOPS for the active opcode (1 TOPS = 1000 GFLOP/s)
     BW_sust = sustained post-soak DRAM bandwidth in GB/s
 
-Note: 1 TOPS = 1000 GFLOP/s, 1 byte = 8 bits, 2 FLOPs per MAC:
-    AI_req(b) = 2 / (b / 8) = 16 / b  FLOP/byte  =>  B_ridge = (P_sust / BW_sust) / (16 / b)
-    Wait: B * 2 FLOPs per weight / (b/8 bytes per weight) = B * 16 / b FLOP/byte.
-    Setting B * 16 / b = (P_sust * 1000) / BW_sust gives:
-    B_ridge = (b * P_sust * 1000) / (16 * BW_sust)  when P_sust is in TOPS and BW_sust is in GB/s!
-    (Equivalently, with P_sust in GFLOP/s: B_ridge = b * P_sust_gflops / (16 * BW_sust_gbs).)
-    For example, at b=4.5, P_sust=70 TOPS (70,000 GFLOP/s), BW_sust=576 GB/s:
-    B_ridge = 4.5 * 70000 / (16 * 576) = 34.2 tokens!
+Derivation (2 FLOPs per MAC, 8 bits per byte):
+    AI(B, b) = (B * 2) / (b / 8) = (B * 16) / b  FLOP/byte
+    Setting AI(B_ridge, b) = (P_sust * 1000) / BW_sust gives:
+    B_ridge(b) = (b * P_sust * 1000) / (16 * BW_sust)
+    Example: at b=4.5, P_sust=70 TOPS (70,000 GFLOP/s), BW_sust=576 GB/s:
+    B_ridge = 4.5 * 70000 / (16 * 576) = 34.18 tokens.
 """
 
 from __future__ import annotations
@@ -63,16 +61,25 @@ def detect_gpu_summary(gpu_id: int = 0) -> Dict[str, str]:
     for cmd, vendor in (
         (["nvidia-smi", "--query-gpu=name,driver_version", "--format=csv,noheader", "-i", str(gpu_id)], "nvidia"),
         (["rocm-smi", "--showproductname", "--showdriverversion"], "amd"),
+        (["system_profiler", "SPDisplaysDataType"], "apple"),
     ):
         try:
             proc = subprocess.run(cmd, capture_output=True, text=True, timeout=5, check=False)
             if proc.returncode == 0 and proc.stdout.strip():
+                if vendor == "apple" and "Apple" not in proc.stdout:
+                    continue
                 info["vendor"] = vendor
                 first = proc.stdout.strip().splitlines()[0]
                 info["name"] = first.strip()
                 if vendor == "nvidia" and "," in first:
                     parts = [p.strip() for p in first.split(",", 1)]
                     info["name"], info["driver"] = parts[0], parts[1]
+                elif vendor == "apple":
+                    for line in proc.stdout.splitlines():
+                        if "Chipset Model:" in line:
+                            info["name"] = line.split(":", 1)[1].strip()
+                            info["arch"] = "metal"
+                            break
                 break
         except (FileNotFoundError, subprocess.TimeoutExpired):
             continue
@@ -85,12 +92,14 @@ def build_silicon_truth(
     vendor: str,
     arch: str,
     vram_gib: float,
-    dram_spec_gbs: float,
+    dram_spec_gbs: Optional[float],
     dram_sust_gbs: float,
     mall_cliff_mib: float,
     primary_opcode: str,
     sustained_tops: float,
     peak_spec_tops: float = 0.0,
+    secondary_opcodes: Optional[Dict[str, float]] = None,
+    opcode_dtype_compat: Optional[Dict[str, List[str]]] = None,
     mall_peak_gbs: float = 0.0,
     d2d_gbs: float = 0.0,
     d2h_gbs: float = 0.0,
@@ -109,11 +118,24 @@ def build_silicon_truth(
     if probes_run is None:
         probes_run = ["M1_dram_mall_sweep", "M2_soaked_opcode", "M3_ridge_occupancy", "M4_kloop", "M5_runtime_copy"]
 
-    eff_pct = round((dram_sust_gbs / dram_spec_gbs) * 100.0, 2) if dram_spec_gbs > 0 else 0.0
+    eff_pct: Optional[float] = (
+        round((dram_sust_gbs / dram_spec_gbs) * 100.0, 2)
+        if (dram_spec_gbs is not None and dram_spec_gbs > 0)
+        else None
+    )
     ridges = {
         f"{bpw:.1f}": round(compute_verify_ridge(bpw, sustained_tops, dram_sust_gbs), 2)
         for bpw in bpw_grid
     }
+    compute_obj: Dict[str, object] = {
+        "primary_opcode": primary_opcode,
+        "peak_spec_tops": peak_spec_tops,
+        "sustained_tops": sustained_tops,
+    }
+    if secondary_opcodes:
+        compute_obj["secondary_opcodes"] = {k: float(v) for k, v in secondary_opcodes.items()}
+    if opcode_dtype_compat:
+        compute_obj["opcode_dtype_compat"] = opcode_dtype_compat
     return {
         "schema_version": "1.0",
         "timestamp_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -136,11 +158,7 @@ def build_silicon_truth(
             "d2h_gbs": d2h_gbs,
             "h2d_gbs": h2d_gbs,
         },
-        "compute": {
-            "primary_opcode": primary_opcode,
-            "peak_spec_tops": peak_spec_tops,
-            "sustained_tops": sustained_tops,
-        },
+        "compute": compute_obj,
         "rooflines": {
             "formula_divisor": FORMULA_DIVISOR,
             "verify_ridge_by_bpw": ridges,
@@ -237,6 +255,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             primary_opcode=str(raw["primary_opcode"]),
             sustained_tops=float(raw["sustained_tops"]),
             peak_spec_tops=float(raw.get("peak_spec_tops", 0.0)),
+            secondary_opcodes=raw.get("secondary_opcodes"),
+            opcode_dtype_compat=raw.get("opcode_dtype_compat"),
             mall_peak_gbs=float(raw.get("mall_peak_gbs", 0.0)),
             d2d_gbs=float(raw.get("d2d_gbs", 0.0)),
             d2h_gbs=float(raw.get("d2h_gbs", 0.0)),
@@ -257,7 +277,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 file=sys.stderr,
             )
             return 2
-        dram_spec = args.dram_spec_gbs or args.dram_sust_gbs
+        dram_spec = args.dram_spec_gbs
         truth = build_silicon_truth(
             device_name=args.name or detected["name"],
             vendor=args.vendor or detected["vendor"],

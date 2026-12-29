@@ -1,8 +1,8 @@
 {
   "name": "inference-doctor-xray",
   "displayName": "Inference Doctor w/X-Ray",
-  "version": "1.0.0",
-  "description": "Inference Doctor w/X-Ray — Zero-assumptions, full-knowledge LLM/VLM inference hill-climbing across bare-metal GPU silicon, weights, quantization, KV compression, and speculative decoding. Enforces Phase 0 Silicon X-Ray, Phase 1 Model/Engine X-Ray, Phase 2 blinded multi-agent stress-testing + 5-15 min kill-tests, Phase 3 immutable anti-hallucination quality gates, and Phase 4 single-lever AB optimization to empirical saturation with atomic production promotion.",
+  "version": "1.1.0",
+  "description": "Inference Doctor w/X-Ray v1.1.0 — Autonomous multi-wave, multi-hour LLM/VLM inference hill-climbing across bare-metal GPU silicon, weights, custom fused engines, quantization, KV compression, and speculative decoding. Enforces Phase 0 Silicon X-Ray, Phase 1 Model/Engine X-Ray, check-route Custom-First Pivot (min CCS < 65% -> immediate Phase 2A custom fused engine), mandatory campaign floors (>=12 waves / >=2.5 GPU hrs), blinded multi-agent stress-testing + 5-15 min kill-tests, anti-hallucination quality gates, and atomic promotion.",
   "author": {
     "name": "Edward Ashdown (edsmashd)"
   },

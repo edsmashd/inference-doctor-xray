@@ -23,23 +23,25 @@ Do NOT optimize timidly. Treat every campaign as an ambitious multi-turn enginee
    - Demand **both** a first-principles derivation AND a **5–15 minute falsification probe** before accepting any "impossible" verdict.
 3. **Never Detour to a `0.5×` Opcode:**
    - Once Phase 0 proves a `2×` native ISA opcode exists (e.g., `v_wmma_i32_16x16x16_iu8` or FP8 Tensor Core at `2×` FP16 peak), lock that opcode as the primary prefill/verify target. Do NOT detour into building a full custom FP16 engine first just because the initial `iu8` prototype hit a VGPR cliff — fix the register cliff directly!
-4. **X-Ray-Anchored Ceiling Capture Score (`CCS`), Dynamic Target & 3-Breaker Circuit Breaker:**
-   - Replace arbitrary flat multipliers with realistic-yet-aspirational targets derived directly from Phase 0 + 1 + 1.0 telemetry (`hillclimb_gate.py check-target`):
-     - **Pure `B=1` Decode:** $C_{\text{practical}} = \eta_{\text{mem}} \cdot BW_{\text{sust}} / \text{active\_bytes}$ ($\eta_{\text{mem}} = 0.90\text{–}0.95$)
-     - **Speculative Decode:** $C_{\text{practical}} = \eta_{\text{spec}} \cdot E[C]_{\text{probe}} / (t_{\text{ver,min}} + t_{\text{draft,min}})$ ($\eta_{\text{spec}} = 0.80\text{–}0.90$)
-     - **Prefill (`1K/4K`):** $C_{\text{practical}} = \eta_{\text{comp}} \cdot P_{\text{best\_opcode}} / (2 \cdot N_{\text{active}})$ ($\eta_{\text{comp}} = 0.65\text{–}0.75$)
+4. **Phase 1.0 Routing Gate (`check-route`), Split-Regime `CCS` & Mandatory Campaign Floor:**
+   - Immediately after Phase 0 + 1 + `w00` + public drafter check (minutes `15–20`), run **`hillclimb_gate.py check-route`**. It computes **tamper-resistant** hardware ceilings directly from `silicon_truth.json` + `model_xray.json` (rejecting sandbagged ceilings `< 85%` of physics floor, and using the hardware DRAM verify floor — never bloated stock `step_ms`):
+     - **Pure `B=1` Decode:** $C_{\text{practical}} = 0.90 \cdot BW_{\text{sust}} / \text{active\_weight\_GB}$
+     - **Speculative Decode:** $C_{\text{practical}} = 0.85 \cdot E[C]_{\text{probe}} / (t_{\text{verify\_floor}} + t_{\text{draft,min}})$
+     - **Prefill (`1K/4K`):** $C_{\text{practical}} = 0.65 \cdot P_{\text{best\_opcode}} \cdot 1000 / (2 \cdot N_{\text{active,B}})$
+   - **Immediate Custom-First Pivot (`min(CCS_decode, CCS_prefill)`):**
+     - **`< 65%` → `IMMEDIATE_CUSTOM_FUSED_ENGINE`:** **Stop stock CLI flag tweaking immediately (max 2 stock waves solely for oracle/drafter verification)** and go straight into **Phase 2A Custom Fused Bare-Metal Engine** tailored hand-in-glove to the X-Ray!
+     - **`65%–75%` → `HYBRID_CUSTOM_KERNELS`:** Write targeted fused kernels/extensions for the lagging regime.
+     - **`>= 75%` → `STOCK_ENGINE_HILLCLIMB`:** Stock runtime is already near silicon peak (e.g., H100 + TRT-LLM/SGLang); hill-climb drafters, scheduling, and micro-kernels without rewriting the engine.
+   - **Mandatory Multi-Wave, Multi-Hour Campaign Floor:** Commit to **`>= 12` non-`BASE` waves AND `>= 2.5` active GPU hours** (`4` waves / `0.5 h` ONLY if `baseline_already_optimized: true`) unless **true dual-regime saturation (`min CCS >= 85%`)** is reached early!
+   - **Hard No-Stock-Graduation Lock:** While `min CCS < 65%` and `custom_engine_built == false`, graduation is **hard-blocked** (`should_stop: false`).
    - **Dynamic Target Tiers (anchored vs unmodified Wave-0 base, NOT already-optimized stacks):**
      - `R_phys >= 3.0×`: **`T_target = max(3.0×, 0.80 × R_phys)`** (high headroom — `3×` guide active + aims higher!)
      - `1.5× <= R_phys < 3.0×`: **`T_target = 0.85 × R_phys`** (medium headroom — aspirational `85%`, never chases impossible `3×`)
      - `R_phys < 1.5×`: **`T_target = 0.90 × R_phys`** (tight / already-optimized — squeezes real fat cleanly!)
-   - **Ceiling Capture Score (`CCS = current / C_practical`):**
-     - **`< 70%` (`UNDER_OPTIMIZED`):** NEVER stop — attack structural step-functions!
-     - **`70%–85%` (`CLIMBING`):** Keep executing waves while kill-tests show `>= +3%–5%` net gain.
-     - **`>= 85%` (`SILICON_SATURATED`):** Graduate once `remaining_clear_paths == 0`.
-   - **3-Breaker Anti-Wheel-Spinning Circuit Breaker:**
-     1. *Diminishing-Returns Velocity Floor:* 2 consecutive `KEEP` waves `< +3.0%` AND `CCS >= 75%` → graduate cleanly.
-     2. *Orthogonal Kill-Test Exhaustion:* 3 consecutive orthogonal kills AND `remaining_clear_paths == 0` → graduate cleanly.
-     3. *Plateau Pivot Breaker:* 4 consecutive waves (or 4 active GPU hrs) `< +5.0%` cumulative gain while `CCS < 85%` → **freeze coding & run a 10-min `blind-council` paradigm audit** (either unlock a new step-function or graduate if none passes a 15-min kill-test).
+   - **Post-Floor 3-Breaker Anti-Wheel-Spinning Circuit Breaker:**
+     1. *Diminishing-Returns Velocity Floor:* 2 consecutive `KEEP` waves `< +3.0%` AND `min CCS >= 75%` (after campaign floor & custom-engine requirement) → graduate cleanly.
+     2. *Orthogonal Kill-Test Exhaustion:* 3 consecutive orthogonal kills AND `remaining_clear_paths == 0` (after campaign floor & custom-engine requirement) → graduate cleanly.
+     3. *Plateau Pivot Breaker:* 4 consecutive waves (or `>= 4.0` active GPU hrs) `< +5.0%` cumulative gain while `min CCS < 85%` → **freeze coding & run a 10-min `blind-council` paradigm audit** (either unlock a new step-function or graduate post-floor if none passes a 15-min kill-test).
 
 ---
 

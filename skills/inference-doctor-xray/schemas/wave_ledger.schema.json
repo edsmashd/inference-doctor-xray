@@ -23,15 +23,22 @@
     "wave_id": { "type": "string", "minLength": 1 },
     "category": {
       "type": "string",
-      "enum": ["memory", "compute", "kernel", "speculation", "quantization", "cache", "runtime", "scheduling"]
+      "enum": ["memory", "compute", "kernel", "speculation", "quantization", "cache", "runtime", "scheduling", "engine"]
     },
     "lever": { "type": "string", "minLength": 3 },
     "expected_hours": { "type": "number", "minimum": 0 },
     "killtest_passed": { "type": "boolean" },
     "killtest_artifact": { "type": "string" },
     "lossless_required": { "type": "boolean" },
+    "cross_backend_parity": { "type": "boolean" },
+    "top1_match_pct": { "type": "number", "minimum": 0, "maximum": 100 },
     "kld": { "type": "number", "minimum": 0 },
     "elf_vgpr_spills": { "type": "integer", "minimum": 0 },
+    "elf_sgpr_spills": { "type": "integer", "minimum": 0 },
+    "elf_priv_bytes": { "type": "integer", "minimum": 0 },
+    "remaining_clear_paths": { "type": "integer", "minimum": 0 },
+    "custom_engine_built": { "type": "boolean" },
+    "engine_name": { "type": "string" },
     "metrics": {
       "type": "object",
       "properties": {
@@ -42,10 +49,16 @@
         "tool_call_tps": { "type": "number", "minimum": 0 },
         "prefill_4k_tps": { "type": "number", "minimum": 0 },
         "runs_confirmed": { "type": "integer", "minimum": 1 },
-        "dram_pin_pct": { "type": "number", "minimum": 0, "maximum": 100 }
+        "dram_pin_pct": { "type": "number", "minimum": 0, "maximum": 100 },
+        "ccs_pct": { "type": "number", "minimum": 0, "maximum": 200 },
+        "ccs_decode_pct": { "type": "number", "minimum": 0, "maximum": 200 },
+        "ccs_prefill_pct": { "type": "number", "minimum": 0, "maximum": 200 },
+        "wave_gain_pct": { "type": "number" },
+        "wave_active_gpu_hours": { "type": "number", "minimum": 0 },
+        "custom_engine_built": { "type": "boolean" }
       }
     },
-    "decision": { "type": "string", "enum": ["KEEP", "KILL", "DEFER"] },
+    "decision": { "type": "string", "enum": ["BASE", "KEEP", "KILL", "DEFER"] },
     "failure_mechanism": { "type": "string" },
     "notes": { "type": "string" }
   }

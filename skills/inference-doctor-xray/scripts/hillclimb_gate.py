@@ -1,36 +1,357 @@
 #!/usr/bin/env python3
-"""hillclimb_gate.py — State-Machine & Accounting Enforcer for Zero-Priors Hill-Climbing.
+"""hillclimb_gate.py — Hardened v1.1.0 State-Machine & Accounting Enforcer.
 
-Enforces the five immutable laws across an optimization workspace:
-  - Blocks Wave 1 until BOTH `silicon_truth.json` (Phase 0) and `model_xray.json` (Phase 1) exist.
-  - Blocks any multi-hour wave (`expected_hours > 0.5`) unless a passing kill-test JSON is supplied.
-  - Enforces Gate E0 (0 ELF spills) and Gate Q1 (0.0000 KLD for lossless; < 0.015 for lossy).
-  - Enforces honest accounting (Gate P0): rejects blending tool-call speeds with normal speeds
-    without separate normal domains, and rejects single-run unconfirmed stochastic T=1.0 claims.
-  - Evaluates empirical silicon saturation stop criteria (>=90% DRAM pin wall or 3 consecutive
-    killed orthogonal levers).
-  - Appends every KEEP/KILL/DEFER outcome to `waves_ledger.jsonl`.
+Enforces watertight zero-priors, custom-first, anti-hallucination hill-climbing:
+  - Phase 0 (`silicon_truth.json`, exact divisor-16 integer), Phase 1 (`model_xray.json`),
+    and Golden Oracle (`w00_kld_ref.json`) required before Wave 1.
+  - Speculation-decoupled `check-route` persists `route_decision.json` bound by SHA-256
+    prefixes; never conflates missing drafter with bad engine kernels; models MoE batch-union
+    and compute-bound verify floors; selects opcodes compatible with active quant precision.
+  - `validate_accounting` rejects NaN/Inf/negatives, enforces strict decision/category enums,
+    VGPR/SGPR/private-byte 0-spill gates, `lossless` (0.0), `cross_backend_parity` (<=0.005),
+    and `lossy` (<0.015) modes, and blocks blended tool+normal headlines.
+  - `evaluate_saturation` reads metrics & `custom_engine_built` strictly from `KEEP` entries
+    (never `KILL`/`DEFER`), computes Pareto-consistent `min(ccs_decode, ccs_prefill)` on a
+    SINGLE `KEEP` config (zero Frankenstein cross-wave max-mixing), requires split CCS +
+    speedup, blocks stock graduation at `min CCS < 65%`, enforces mandatory campaign floors
+    (`>= 12` waves / `>= 2.5` active GPU hrs unless dual-regime `>= 85%` saturation), and
+    provides two auditable anti-deadlock escape hatches (`custom_pivot_veto` and
+    `blind_council_exhausted_receipt`).
+  - Hash-chains `waves_ledger.jsonl` (`prev_entry_sha256` -> `entry_sha256`), enforces unique
+    `wave_id` and monotonic UTC timestamps, serializes strictly with `allow_nan=False`.
 """
 
 from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
 import json
 import math
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 
 LOSSY_KLD_MAX = 0.015
+CROSS_BACKEND_KLD_MAX = 0.005
 KILLTEST_HOURS_THRESHOLD = 0.5
 SATURATION_DRAM_PCT = 90.0
 SATURATION_CONSECUTIVE_KILLS = 3
 MIN_AMBITION_SPEEDUP_X = 3.0
-CCS_UNDER_OPT_PCT = 70.0
+CUSTOM_PIVOT_CCS_PCT = 65.0
+HYBRID_PIVOT_CCS_PCT = 75.0
 CCS_DIMINISHING_FLOOR_PCT = 75.0
 CCS_SATURATED_PCT = 85.0
+DEFAULT_MIN_WAVES = 12
+DEFAULT_MIN_ACTIVE_GPU_HOURS = 2.5
+ALREADY_OPT_MIN_WAVES = 4
+ALREADY_OPT_MIN_ACTIVE_GPU_HOURS = 0.5
+MAX_STOCK_WAVES_ON_CUSTOM_ROUTE = 2
+CEILING_SANDBAG_FLOOR_RATIO = 0.85
+ABA_HARD_MIN_SAMPLES = 6
+ABA_HARD_MAX_REGRESSION_PCT = 3.0
+ALLOWED_DECISIONS = {"BASE", "KEEP", "KILL", "DEFER"}
+ALLOWED_CATEGORIES = {
+    "memory",
+    "compute",
+    "kernel",
+    "speculation",
+    "quantization",
+    "cache",
+    "runtime",
+    "scheduling",
+    "engine",
+}
+PRECISION_COMPAT_BY_MODE = {
+    "bf16_lossless": {"bf16", "f16", "wmma_bf16", "wmma_f16", "wmma_fp16"},
+    "f16_lossless": {"f16", "bf16", "wmma_f16", "wmma_fp16", "wmma_bf16"},
+    "fp8": {"fp8", "wmma_fp8", "bf16", "f16", "wmma_f16", "wmma_bf16"},
+    "int4_quant": {"iu8", "iu4", "fp8", "wmma_iu8", "wmma_iu4", "wmma_fp8", "bf16", "f16", "wmma_fp16"},
+    "int8_quant": {"iu8", "fp8", "wmma_iu8", "wmma_fp8", "bf16", "f16", "wmma_fp16"},
+}
+
+
+def _sha256_file_prefix(path: Path, max_bytes: int = 8 * 1024 * 1024) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        remaining = max_bytes
+        while remaining > 0:
+            chunk = f.read(min(remaining, 1024 * 1024))
+            if not chunk:
+                break
+            h.update(chunk)
+            remaining -= len(chunk)
+    return h.hexdigest()[:16]
+
+
+def _entry_digest(entry_without_digest: Dict[str, Any]) -> str:
+    canonical = json.dumps(entry_without_digest, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:24]
+
+
+def _require_finite_pos(val: Any, name: str) -> float:
+    if isinstance(val, bool):
+        raise ValueError(f"{name} must be a finite positive number (got bool).")
+    try:
+        f = float(val)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be a finite positive number (got {val!r}).") from exc
+    if not math.isfinite(f) or f <= 0.0:
+        raise ValueError(f"{name} must be finite and > 0 (got {f!r}).")
+    return f
+
+
+def _require_finite_nonneg(val: Any, name: str) -> float:
+    if isinstance(val, bool):
+        raise ValueError(f"{name} must be a finite non-negative number (got bool).")
+    try:
+        f = float(val)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be a finite non-negative number (got {val!r}).") from exc
+    if not math.isfinite(f) or f < 0.0:
+        raise ValueError(f"{name} must be finite and >= 0 (got {f!r}).")
+    return f
+
+
+def _select_compatible_tops(
+    compute: Dict[str, Any],
+    *,
+    precision_mode: str = "auto",
+    model_bpw: float = 4.5,
+) -> Tuple[str, float]:
+    primary_name = str(compute["primary_opcode"])
+    primary_tops = _require_finite_pos(compute["sustained_tops"], "compute.sustained_tops")
+    secondary_raw = compute.get("secondary_opcodes") or {}
+    compat_map = compute.get("opcode_dtype_compat") or {}
+
+    if precision_mode == "auto":
+        if model_bpw >= 14.0:
+            precision_mode = "bf16_lossless"
+        elif model_bpw >= 7.0:
+            precision_mode = "int8_quant"
+        else:
+            precision_mode = "int4_quant"
+
+    allowed_tags = PRECISION_COMPAT_BY_MODE.get(precision_mode, set())
+    candidates: List[Tuple[str, float]] = [(primary_name, primary_tops)]
+    for name, tops_val in secondary_raw.items():
+        tops = _require_finite_pos(tops_val, f"compute.secondary_opcodes.{name}")
+        lname = str(name).lower()
+        explicit_compat = compat_map.get(name)
+        if isinstance(explicit_compat, list) and explicit_compat:
+            if precision_mode in explicit_compat or any(t in allowed_tags for t in explicit_compat):
+                candidates.append((str(name), tops))
+        elif not allowed_tags or any(tok in lname for tok in allowed_tags):
+            candidates.append((str(name), tops))
+
+    return max(candidates, key=lambda kv: kv[1])
+
+
+def load_xray_physics(
+    workdir: Path,
+    *,
+    precision_mode: str = "auto",
+) -> Dict[str, Any]:
+    """Read tamper-resistant physical specs from silicon_truth.json + model_xray.json."""
+    st_path = workdir / "silicon_truth.json"
+    mx_path = workdir / "model_xray.json"
+    if not st_path.exists():
+        raise FileNotFoundError(f"Phase 0 missing: {st_path}")
+    if not mx_path.exists():
+        raise FileNotFoundError(f"Phase 1 missing: {mx_path}")
+
+    st = json.loads(st_path.read_text(encoding="utf-8"))
+    mx = json.loads(mx_path.read_text(encoding="utf-8"))
+
+    divisor = st.get("rooflines", {}).get("formula_divisor")
+    if isinstance(divisor, bool) or not isinstance(divisor, int) or divisor != 16:
+        raise ValueError("silicon_truth.json invalid: formula_divisor must be exact integer 16.")
+
+    dram_sust_gbs = _require_finite_pos(st["memory"]["dram_sust_gbs"], "memory.dram_sust_gbs")
+    fp = mx["footprint"]
+    topo = mx.get("topology", {})
+    total_bytes = _require_finite_pos(fp["total_bytes"], "footprint.total_bytes")
+    active_bytes = _require_finite_pos(
+        fp.get("active_bytes_decode_b1", fp["active_bytes_per_token_est"]),
+        "footprint.active_bytes_per_token_est",
+    )
+    if active_bytes > total_bytes * 1.001:
+        raise ValueError(
+            f"model_xray.json invalid: active_bytes ({active_bytes:.0f}) > total_bytes ({total_bytes:.0f})."
+        )
+    total_params = _require_finite_pos(fp["total_params"], "footprint.total_params")
+    model_bpw = _require_finite_pos(fp.get("effective_bpw", (total_bytes * 8.0) / total_params), "effective_bpw")
+
+    best_opcode, best_tops = _select_compatible_tops(
+        st["compute"], precision_mode=precision_mode, model_bpw=model_bpw
+    )
+    active_weight_gb = active_bytes / 1e9
+
+    if fp.get("active_params_prefill") is not None:
+        active_params_prefill_b = _require_finite_pos(fp["active_params_prefill"], "footprint.active_params_prefill") / 1e9
+    else:
+        token_embd_b = float(fp.get("token_embd_bytes", 0) or 0)
+        out_head_b = float(fp.get("output_head_bytes", 0) or 0)
+        non_embd_bytes = max(1.0, active_bytes - (0.0 if out_head_b == 0.0 else out_head_b))
+        # Rough fallback if older model_xray.json lacked active_params_prefill
+        active_params_prefill_b = (total_params * min(1.0, non_embd_bytes / max(total_bytes - token_embd_b, 1.0))) / 1e9
+
+    active_params_prefill_b = max(1e-6, min(active_params_prefill_b, total_params / 1e9))
+
+    return {
+        "dram_sust_gbs": dram_sust_gbs,
+        "best_opcode": best_opcode,
+        "best_soaked_tops": best_tops,
+        "model_bpw": model_bpw,
+        "active_weight_gb": active_weight_gb,
+        "active_params_b": active_params_prefill_b,
+        "total_params_b": total_params / 1e9,
+        "b1_dram_floor_ms": (active_weight_gb / dram_sust_gbs) * 1000.0,
+        "is_moe": bool(topo.get("is_moe", False)),
+        "expert_count": int(topo.get("expert_count", 0) or 0),
+        "expert_used_count": int(topo.get("expert_used_count", 0) or 0),
+        "silicon_sha256_prefix": _sha256_file_prefix(st_path),
+        "model_xray_sha256_prefix": _sha256_file_prefix(mx_path),
+    }
+
+
+def evaluate_engine_route(
+    *,
+    dram_sust_gbs: float,
+    best_soaked_tops: float,
+    active_weight_gb: float,
+    active_params_b: float,
+    stock_decode_tps: float,
+    stock_prefill_tps: float,
+    stock_spec_tps: Optional[float] = None,
+    best_drafter_ec: float = 1.0,
+    drafter_min_ms: float = 0.0,
+    verify_batch_size: int = 1,
+    kv_read_gb_per_step: float = 0.0,
+    is_moe: bool = False,
+    expert_count: int = 0,
+    expert_used_count: int = 0,
+    moe_routed_weight_gb_b1: float = 0.0,
+) -> Dict[str, Any]:
+    """Speculation-decoupled, MoE- & compute-aware X-Ray routing gate.
+
+    Compares pure B=1 kernel efficiency apples-to-apples against B=1 DRAM ceiling,
+    and evaluates speculative efficiency separately ONLY when `stock_spec_tps` is
+    provided — so an H100 TRT-LLM/SGLang stack running fast B=1 without a drafter
+    is NEVER falsely ordered to rewrite CUDA!
+    """
+    dram_sust_gbs = _require_finite_pos(dram_sust_gbs, "dram_sust_gbs")
+    best_soaked_tops = _require_finite_pos(best_soaked_tops, "best_soaked_tops")
+    active_weight_gb = _require_finite_pos(active_weight_gb, "active_weight_gb")
+    active_params_b = _require_finite_pos(active_params_b, "active_params_b")
+    stock_decode_tps = _require_finite_pos(stock_decode_tps, "stock_decode_tps")
+    stock_prefill_tps = _require_finite_pos(stock_prefill_tps, "stock_prefill_tps")
+    best_drafter_ec = _require_finite_pos(best_drafter_ec, "best_drafter_ec")
+    if best_drafter_ec < 1.0:
+        raise ValueError("best_drafter_ec must be >= 1.0.")
+    drafter_min_ms = _require_finite_nonneg(drafter_min_ms, "drafter_min_ms")
+    kv_read_gb_per_step = _require_finite_nonneg(kv_read_gb_per_step, "kv_read_gb_per_step")
+    b_ver = max(1, int(verify_batch_size))
+
+    mem_eff = 0.90
+    spec_eff = 0.85
+    comp_eff_prefill = 0.45 if is_moe else 0.65
+
+    # Pure B=1 decode kernel ceiling (apples-to-apples with stock_decode_tps)
+    t_b1_floor_s = (active_weight_gb + kv_read_gb_per_step) / (mem_eff * dram_sust_gbs)
+    c_practical_b1 = 1.0 / t_b1_floor_s
+    ccs_kernel_b1_pct = (stock_decode_tps / c_practical_b1) * 100.0
+
+    # Verify batch floor (accounts for MoE unique-expert union AND compute-bound verify ridge)
+    verify_weight_gb = active_weight_gb + kv_read_gb_per_step
+    if is_moe and expert_count > 0 and expert_used_count > 0 and moe_routed_weight_gb_b1 > 0 and b_ver > 1:
+        uniq = expert_count * (1.0 - (1.0 - expert_used_count / expert_count) ** b_ver)
+        exp_mult = max(1.0, uniq / expert_used_count)
+        verify_weight_gb = (active_weight_gb - moe_routed_weight_gb_b1) + moe_routed_weight_gb_b1 * exp_mult + kv_read_gb_per_step
+
+    t_verify_mem_s = verify_weight_gb / (mem_eff * dram_sust_gbs)
+    t_verify_cmp_s = (2.0 * active_params_b * b_ver) / (comp_eff_prefill * best_soaked_tops * 1000.0)
+    t_verify_floor_s = max(t_verify_mem_s, t_verify_cmp_s)
+
+    c_practical_spec: Optional[float] = None
+    ccs_spec_pct: Optional[float] = None
+    if best_drafter_ec > 1.0:
+        # Floor against B=1 prevents drafter_min_ms inflation from sandbagging ceiling
+        raw_spec = (spec_eff * best_drafter_ec) / (t_verify_floor_s + (drafter_min_ms / 1000.0))
+        c_practical_spec = max(c_practical_b1, raw_spec)
+        if stock_spec_tps is not None:
+            stock_spec_tps = _require_finite_pos(stock_spec_tps, "stock_spec_tps")
+            ccs_spec_pct = (stock_spec_tps / c_practical_spec) * 100.0
+
+    c_practical_prefill = (comp_eff_prefill * best_soaked_tops * 1000.0) / (2.0 * active_params_b)
+    ccs_prefill_pct = (stock_prefill_tps / c_practical_prefill) * 100.0
+
+    # Apples-to-apples decode CCS: speculative ONLY when stock_spec_tps was actually measured
+    if ccs_spec_pct is not None:
+        ccs_decode_pct = ccs_spec_pct
+        c_practical_decode = float(c_practical_spec)
+        decode_regime = "speculative"
+    else:
+        ccs_decode_pct = ccs_kernel_b1_pct
+        c_practical_decode = c_practical_b1
+        decode_regime = "b1_dense"
+
+    min_ccs_pct = min(ccs_decode_pct, ccs_prefill_pct)
+
+    if min_ccs_pct < CUSTOM_PIVOT_CCS_PCT:
+        route = "IMMEDIATE_CUSTOM_FUSED_ENGINE"
+        reason = (
+            f"Stock engine leaves massive headroom (min CCS={min_ccs_pct:.1f}% < {CUSTOM_PIVOT_CCS_PCT:.0f}% "
+            f"[{decode_regime}={ccs_decode_pct:.1f}%, prefill={ccs_prefill_pct:.1f}%]): "
+            "STOP stock CLI flag tuning immediately after w00 golden oracle + Phase 1.0 drafter check "
+            "and enter Phase 2A Custom Fused Bare-Metal Engine (start with 2A-0 fork-vs-scratch)!"
+        )
+    elif min_ccs_pct < HYBRID_PIVOT_CCS_PCT:
+        route = "HYBRID_CUSTOM_KERNELS"
+        reason = (
+            f"Stock engine lags on at least one regime (min CCS={min_ccs_pct:.1f}% in "
+            f"[{CUSTOM_PIVOT_CCS_PCT:.0f}%, {HYBRID_PIVOT_CCS_PCT:.0f}%)): inject targeted fused custom "
+            "kernels/extensions for the lagging regime."
+        )
+    elif best_drafter_ec > 1.0 and stock_spec_tps is None:
+        route = "ENABLE_STOCK_SPECULATION"
+        reason = (
+            f"Stock kernels already near silicon peak (B=1={ccs_kernel_b1_pct:.1f}%, prefill={ccs_prefill_pct:.1f}%), "
+            "and a pre-trained drafter is available: enable native speculative decoding first before considering "
+            "any custom rewrite!"
+        )
+    else:
+        route = "STOCK_ENGINE_HILLCLIMB"
+        reason = (
+            f"Stock engine already near silicon peak (min CCS={min_ccs_pct:.1f}% >= {HYBRID_PIVOT_CCS_PCT:.0f}%): "
+            "hill-climb drafters, scheduling, and micro-kernels without a full engine rewrite."
+        )
+
+    return {
+        "schema_version": "1.1",
+        "route": route,
+        "decode_regime": decode_regime,
+        "is_moe": is_moe,
+        "verify_batch_size": b_ver,
+        "best_drafter_ec": round(best_drafter_ec, 3),
+        "drafter_min_ms": round(drafter_min_ms, 3),
+        "verify_floor_ms": round(t_verify_floor_s * 1000.0, 3),
+        "c_practical_b1_tps": round(c_practical_b1, 2),
+        "c_practical_spec_tps": round(c_practical_spec, 2) if c_practical_spec is not None else None,
+        "c_practical_decode_tps": round(c_practical_decode, 2),
+        "c_practical_prefill_tps": round(c_practical_prefill, 2),
+        "stock_decode_tps": round(stock_decode_tps, 2),
+        "stock_spec_tps": round(stock_spec_tps, 2) if stock_spec_tps is not None else None,
+        "stock_prefill_tps": round(stock_prefill_tps, 2),
+        "ccs_kernel_b1_pct": round(ccs_kernel_b1_pct, 2),
+        "ccs_spec_pct": round(ccs_spec_pct, 2) if ccs_spec_pct is not None else None,
+        "ccs_decode_pct": round(ccs_decode_pct, 2),
+        "ccs_prefill_pct": round(ccs_prefill_pct, 2),
+        "min_ccs_pct": round(min_ccs_pct, 2),
+        "custom_engine_required": route == "IMMEDIATE_CUSTOM_FUSED_ENGINE",
+        "reason": reason,
+    }
 
 
 def compute_dynamic_target(
@@ -38,16 +359,21 @@ def compute_dynamic_target(
     practical_ceiling: float,
     current_speed: Optional[float] = None,
     ambition_guide_x: float = MIN_AMBITION_SPEEDUP_X,
+    physics_ceiling_floor: Optional[float] = None,
 ) -> Dict[str, Any]:
-    """Compute X-Ray-anchored dynamic target & Ceiling Capture Score (CCS).
+    """Compute X-Ray-anchored dynamic target & Ceiling Capture Score (CCS)."""
+    wave0_speed = _require_finite_pos(wave0_speed, "wave0_speed")
+    practical_ceiling = _require_finite_pos(practical_ceiling, "practical_ceiling")
+    ambition_guide_x = max(MIN_AMBITION_SPEEDUP_X, _require_finite_pos(ambition_guide_x, "ambition_guide_x"))
 
-    Blends Phase-0/1 practical silicon ceilings with aspiration:
-      - High headroom  (R_phys >= ambition_guide_x): max(ambition_guide_x, 0.80 * R_phys)
-      - Medium headroom (1.5 <= R_phys < guide):     0.85 * R_phys
-      - Tight / optimized (R_phys < 1.5):            0.90 * R_phys
-    """
-    if wave0_speed <= 0 or practical_ceiling <= 0:
-        raise ValueError("wave0_speed and practical_ceiling must be > 0.")
+    if physics_ceiling_floor is not None:
+        physics_ceiling_floor = _require_finite_pos(physics_ceiling_floor, "physics_ceiling_floor")
+        min_allowed = CEILING_SANDBAG_FLOOR_RATIO * physics_ceiling_floor
+        if practical_ceiling < min_allowed:
+            raise ValueError(
+                f"Anti-sandbagging check failed: practical_ceiling={practical_ceiling:.2f} "
+                f"< {CEILING_SANDBAG_FLOOR_RATIO:.0%} of X-Ray physics floor ({min_allowed:.2f})."
+            )
 
     r_phys = practical_ceiling / wave0_speed
     if r_phys >= ambition_guide_x:
@@ -64,8 +390,9 @@ def compute_dynamic_target(
     ccs_pct: Optional[float] = None
     band: Optional[str] = None
     if current_speed is not None:
+        current_speed = _require_finite_nonneg(current_speed, "current_speed")
         ccs_pct = (current_speed / practical_ceiling) * 100.0
-        if ccs_pct < CCS_UNDER_OPT_PCT:
+        if ccs_pct < CUSTOM_PIVOT_CCS_PCT:
             band = "UNDER_OPTIMIZED"
         elif ccs_pct < CCS_SATURATED_PCT:
             band = "CLIMBING"
@@ -97,20 +424,32 @@ def load_ledger(workdir: Path) -> List[Dict[str, Any]]:
     return entries
 
 
-def check_prerequisites(workdir: Path) -> Tuple[bool, List[str]]:
+def load_route_decision(workdir: Path) -> Optional[Dict[str, Any]]:
+    rp = workdir / "route_decision.json"
+    if not rp.exists():
+        return None
+    return json.loads(rp.read_text(encoding="utf-8"))
+
+
+def check_prerequisites(workdir: Path, *, require_oracle: bool = False) -> Tuple[bool, List[str]]:
     missing: List[str] = []
     st_path = workdir / "silicon_truth.json"
     mx_path = workdir / "model_xray.json"
+    oracle_path = workdir / "w00_kld_ref.json"
 
     if not st_path.exists():
         missing.append("Phase 0 missing: silicon_truth.json not found. Run phase0_silicon_xray.py first.")
     else:
         st = json.loads(st_path.read_text(encoding="utf-8"))
-        if st.get("rooflines", {}).get("formula_divisor") != 16:
-            missing.append("Phase 0 invalid: silicon_truth.json must use exact verify ridge formula_divisor == 16.")
+        div = st.get("rooflines", {}).get("formula_divisor")
+        if isinstance(div, bool) or not isinstance(div, int) or div != 16:
+            missing.append("Phase 0 invalid: silicon_truth.json must use exact integer formula_divisor == 16.")
 
     if not mx_path.exists():
         missing.append("Phase 1 missing: model_xray.json not found. Run phase1_model_xray.py first.")
+
+    if require_oracle and not oracle_path.exists():
+        missing.append("Phase 1 golden oracle missing: w00_kld_ref.json not found.")
 
     return len(missing) == 0, missing
 
@@ -120,20 +459,51 @@ def check_wave_authorization(
     wave_id: str,
     expected_hours: float = 1.0,
     killtest_path: Optional[Path] = None,
+    category: Optional[str] = None,
 ) -> Tuple[bool, List[str]]:
     ok, reasons = check_prerequisites(workdir)
     errors = list(reasons)
 
-    if expected_hours > KILLTEST_HOURS_THRESHOLD:
+    try:
+        exp_h = _require_finite_pos(expected_hours, "expected_hours")
+    except ValueError as exc:
+        errors.append(str(exc))
+        exp_h = KILLTEST_HOURS_THRESHOLD + 1.0
+
+    if exp_h > KILLTEST_HOURS_THRESHOLD:
         if killtest_path is None or not killtest_path.exists():
             errors.append(
-                f"Wave '{wave_id}' estimates {expected_hours:.1f}h (> {KILLTEST_HOURS_THRESHOLD}h) "
+                f"Wave '{wave_id}' estimates {exp_h:.1f}h (> {KILLTEST_HOURS_THRESHOLD}h) "
                 "without a passing 5-15 min kill-test JSON. Run a kill-test first!"
             )
         else:
             kt = json.loads(killtest_path.read_text(encoding="utf-8"))
             if not kt.get("passed", False):
                 errors.append(f"Kill-test artifact {killtest_path} did NOT pass (passed={kt.get('passed')}).")
+            kt_wave = kt.get("wave_id")
+            if kt_wave is not None and str(kt_wave) != wave_id:
+                errors.append(f"Kill-test wave_id '{kt_wave}' does not match requested wave '{wave_id}'.")
+
+    # Enforce stock-wave cap when route_decision.json mandates IMMEDIATE_CUSTOM_FUSED_ENGINE
+    route = load_route_decision(workdir)
+    if route and route.get("route") == "IMMEDIATE_CUSTOM_FUSED_ENGINE":
+        entries = load_ledger(workdir)
+        has_custom = any(
+            e.get("decision") == "KEEP" and bool(e.get("custom_engine_built", False))
+            for e in entries
+        )
+        stock_waves = sum(
+            1
+            for e in entries
+            if e.get("decision") != "BASE"
+            and e.get("category") not in ("engine", "kernel")
+            and not bool(e.get("custom_engine_built", False))
+        )
+        if not has_custom and category not in ("engine", "kernel") and stock_waves >= MAX_STOCK_WAVES_ON_CUSTOM_ROUTE:
+            errors.append(
+                f"Route lock: IMMEDIATE_CUSTOM_FUSED_ENGINE active and {stock_waves} stock waves already run "
+                f"(cap={MAX_STOCK_WAVES_ON_CUSTOM_ROUTE}). Switch to category 'engine'/'kernel' (Phase 2A)!"
+            )
 
     return len(errors) == 0, errors
 
@@ -144,20 +514,60 @@ def validate_accounting(
     lossless_required: bool,
     kld: float,
     elf_vgpr_spills: int,
+    elf_sgpr_spills: int = 0,
+    elf_priv_bytes: int = 0,
     stochastic_temp: float = 1.0,
+    cross_backend_parity: bool = False,
+    top1_match_pct: Optional[float] = None,
 ) -> Tuple[bool, List[str]]:
     """Enforce honest accounting (P0), zero ELF spills (E0), and KLD bounds (Q1)."""
     errors: List[str] = []
 
-    if elf_vgpr_spills > 0:
-        errors.append(f"Gate E0 failed: elf_vgpr_spills={elf_vgpr_spills} (must be 0).")
+    try:
+        vgpr = int(elf_vgpr_spills)
+        sgpr = int(elf_sgpr_spills)
+        priv = int(elf_priv_bytes)
+        if isinstance(elf_vgpr_spills, bool) or vgpr < 0 or sgpr < 0 or priv < 0:
+            raise ValueError("Spill counts and priv bytes must be non-negative integers.")
+    except (TypeError, ValueError) as exc:
+        errors.append(f"Gate E0 invalid: {exc}")
+        vgpr = sgpr = priv = 0
 
-    if lossless_required:
-        if kld > 0.0:
-            errors.append(f"Gate Q1 (lossless) failed: kld={kld:.6f} > 0.000000.")
+    if vgpr > 0 or sgpr > 0 or priv > 0:
+        errors.append(
+            f"Gate E0 failed: elf_vgpr_spills={vgpr}, elf_sgpr_spills={sgpr}, elf_priv_bytes={priv} (all must be 0)."
+        )
+
+    try:
+        kld_f = _require_finite_nonneg(kld, "kld")
+    except ValueError as exc:
+        errors.append(f"Gate Q1 invalid: {exc}")
+        kld_f = 999.0
+
+    if cross_backend_parity:
+        if kld_f > CROSS_BACKEND_KLD_MAX:
+            errors.append(
+                f"Gate Q1 (cross_backend_parity) failed: kld={kld_f:.6f} > {CROSS_BACKEND_KLD_MAX:.6f}."
+            )
+        if top1_match_pct is not None:
+            try:
+                t1 = _require_finite_nonneg(top1_match_pct, "top1_match_pct")
+                if t1 < 100.0:
+                    errors.append(f"Gate Q1 (cross_backend_parity) failed: top1_match_pct={t1:.2f}% < 100.0%.")
+            except ValueError as exc:
+                errors.append(f"Gate Q1 invalid: {exc}")
+    elif lossless_required:
+        if kld_f > 0.0:
+            errors.append(f"Gate Q1 (lossless) failed: kld={kld_f:.6f} > 0.000000.")
     else:
-        if kld >= LOSSY_KLD_MAX:
-            errors.append(f"Gate Q1 (lossy) failed: kld={kld:.6f} >= {LOSSY_KLD_MAX}.")
+        if kld_f >= LOSSY_KLD_MAX:
+            errors.append(f"Gate Q1 (lossy) failed: kld={kld_f:.6f} >= {LOSSY_KLD_MAX}.")
+
+    # Validate numeric finiteness across reported metrics
+    for k, v in metrics.items():
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            if not math.isfinite(float(v)):
+                errors.append(f"Gate P0 failed: metric '{k}' is non-finite ({v!r}).")
 
     # Anti-fake-accounting checks
     if metrics.get("blended_tool_and_normal", False):
@@ -166,21 +576,37 @@ def validate_accounting(
             "Report normal_code_tps, normal_prose_tps, normal_reasoning_tps separately from tool_call_tps."
         )
 
-    has_tool = float(metrics.get("tool_call_tps", 0.0) or 0.0) > 0.0
-    normal_domains = [
-        float(metrics.get(k, 0.0) or 0.0)
-        for k in ("normal_code_tps", "normal_prose_tps", "normal_reasoning_tps")
-    ]
+    tool_raw = metrics.get("tool_call_tps", 0.0)
+    try:
+        has_tool = _require_finite_nonneg(tool_raw or 0.0, "tool_call_tps") > 0.0
+    except ValueError as exc:
+        errors.append(f"Gate P0 failed: {exc}")
+        has_tool = False
+
+    normal_domains: List[float] = []
+    for k in ("normal_code_tps", "normal_prose_tps", "normal_reasoning_tps"):
+        try:
+            normal_domains.append(_require_finite_nonneg(metrics.get(k, 0.0) or 0.0, k))
+        except ValueError as exc:
+            errors.append(f"Gate P0 failed: {exc}")
+            normal_domains.append(0.0)
+
     if has_tool and not all(v > 0.0 for v in normal_domains):
         errors.append(
             "Gate P0 failed: tool_call_tps reported without complete normal domain measurements "
             "(normal_code_tps, normal_prose_tps, normal_reasoning_tps)."
         )
 
+    try:
+        temp_f = _require_finite_nonneg(stochastic_temp, "stochastic_temp")
+    except ValueError as exc:
+        errors.append(f"Gate P0 failed: {exc}")
+        temp_f = 1.0
+
     runs_confirmed = int(metrics.get("runs_confirmed", 0) or 0)
-    if stochastic_temp > 0.0 and runs_confirmed < 2:
+    if temp_f > 0.0 and runs_confirmed < 2:
         errors.append(
-            f"Gate P0 failed: stochastic decode (T={stochastic_temp}) requires >= 2 cold repeat runs "
+            f"Gate P0 failed: stochastic decode (T={temp_f}) requires >= 2 cold repeat runs "
             f"(got runs_confirmed={runs_confirmed})."
         )
 
@@ -191,164 +617,283 @@ def evaluate_saturation(
     entries: List[Dict[str, Any]],
     min_speedup_x: float = MIN_AMBITION_SPEEDUP_X,
     baseline_already_optimized: bool = False,
+    min_waves: int = DEFAULT_MIN_WAVES,
+    min_gpu_hours: float = DEFAULT_MIN_ACTIVE_GPU_HOURS,
+    enforce_campaign_floor: bool = True,
+    route_decision: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Check empirical saturation using CCS, dynamic targets & 3-breaker anti-wheel-spinning."""
-    max_dram_pin = 0.0
-    best_avg_speedup_x: Optional[float] = None
-    best_ccs_pct: Optional[float] = None
-    latest_dynamic_target_x: Optional[float] = None
-    already_opt = baseline_already_optimized or any(
-        bool(e.get("baseline_already_optimized", False)) for e in entries
+    """Hardened v1.1.0 saturation evaluator:
+      - STRICTLY aggregates metrics & `custom_engine_built` from `KEEP` entries only
+        (never `KILL` / `DEFER` / arbitrary strings).
+      - Pareto-consistent split-regime CCS: evaluates `min(ccs_decode, ccs_prefill)` on
+        a SINGLE `KEEP` config (never cross-wave max-mixing!).
+      - Blocks stock graduation whenever `min CCS < 65%` and `custom_engine_built == False`.
+      - Enforces mandatory campaign floors (`>= 12` waves / `>= 2.5` GPU hrs) unless
+        dual-regime `min CCS >= 85%` saturation is reached on a single `KEEP` config.
+      - Provides 2 auditable anti-deadlock escape hatches (`custom_pivot_veto`,
+        `blind_council_exhausted_receipt`).
+    """
+    valid_entries = [e for e in entries if e.get("decision") in ALLOWED_DECISIONS]
+    keep_entries = [e for e in valid_entries if e.get("decision") == "KEEP"]
+    non_base_entries = [e for e in valid_entries if e.get("decision") != "BASE"]
+    waves_completed = len(non_base_entries)
+
+    # Trust `already_opt` ONLY from route_decision (measured >= 75%) or explicit caller kwarg
+    route_min_ccs = float(route_decision["min_ccs_pct"]) if (route_decision and route_decision.get("min_ccs_pct") is not None) else None
+    already_opt = bool(baseline_already_optimized) or (
+        route_min_ccs is not None and route_min_ccs >= HYBRID_PIVOT_CCS_PCT
     )
 
-    for e in entries:
+    total_active_gpu_hours = 0.0
+    for e in non_base_entries:
+        hrs = float(e.get("metrics", {}).get("wave_active_gpu_hours", 0.0) or 0.0)
+        if math.isfinite(hrs) and hrs > 0.0:
+            total_active_gpu_hours += hrs
+
+    # Compute Pareto-consistent single-config snapshot from KEEP entries ONLY
+    custom_engine_built = False
+    best_keep_pair_min_ccs: Optional[float] = None
+    best_keep_ccs_decode: Optional[float] = None
+    best_keep_ccs_prefill: Optional[float] = None
+    best_keep_ccs_display: Optional[float] = None
+    best_keep_dram_pin = 0.0
+    best_keep_speedup_x: Optional[float] = None
+    latest_dynamic_target_x: Optional[float] = None
+
+    for e in keep_entries:
         m = e.get("metrics", {})
+        if bool(e.get("custom_engine_built", False)) or bool(m.get("custom_engine_built", False)):
+            custom_engine_built = True
+
         pin = float(m.get("dram_pin_pct", 0.0) or 0.0)
-        max_dram_pin = max(max_dram_pin, pin)
+        if math.isfinite(pin):
+            best_keep_dram_pin = max(best_keep_dram_pin, pin)
 
-        cand_avg: Optional[float] = None
-        if m.get("avg_speedup_vs_base_x") is not None:
-            cand_avg = float(m["avg_speedup_vs_base_x"])
+        dec_ccs = float(m["ccs_decode_pct"]) if m.get("ccs_decode_pct") is not None else None
+        pref_ccs = float(m["ccs_prefill_pct"]) if m.get("ccs_prefill_pct") is not None else None
+        scalar_ccs = float(m["ccs_pct"]) if m.get("ccs_pct") is not None else None
+
+        if dec_ccs is not None and pref_ccs is not None and math.isfinite(dec_ccs) and math.isfinite(pref_ccs):
+            pair_min = min(dec_ccs, pref_ccs)
+            if best_keep_pair_min_ccs is None or pair_min > best_keep_pair_min_ccs:
+                best_keep_pair_min_ccs = pair_min
+                best_keep_ccs_decode = dec_ccs
+                best_keep_ccs_prefill = pref_ccs
+                best_keep_ccs_display = (dec_ccs + pref_ccs) / 2.0
+        elif scalar_ccs is not None and math.isfinite(scalar_ccs):
+            if best_keep_pair_min_ccs is None or scalar_ccs > best_keep_pair_min_ccs:
+                best_keep_pair_min_ccs = scalar_ccs
+                best_keep_ccs_display = scalar_ccs
+
+        # Never blend tool_call speedup into headline normal target
+        cand_sp: Optional[float] = None
+        if m.get("normal_speedup_vs_base_x") is not None and m.get("prefill_speedup_vs_base_x") is not None:
+            cand_sp = (float(m["normal_speedup_vs_base_x"]) + float(m["prefill_speedup_vs_base_x"])) / 2.0
+        elif m.get("normal_speedup_vs_base_x") is not None:
+            cand_sp = float(m["normal_speedup_vs_base_x"])
+        elif m.get("avg_speedup_vs_base_x") is not None:
+            cand_sp = float(m["avg_speedup_vs_base_x"])
         elif m.get("avg_speedup_x") is not None:
-            cand_avg = float(m["avg_speedup_x"])
-        else:
-            comps = [
-                float(m[k])
-                for k in ("normal_speedup_vs_base_x", "prefill_speedup_vs_base_x", "tool_speedup_vs_base_x")
-                if m.get(k) is not None and float(m[k]) > 0.0
-            ]
-            if comps:
-                cand_avg = sum(comps) / len(comps)
-        if cand_avg is not None:
-            best_avg_speedup_x = cand_avg if best_avg_speedup_x is None else max(best_avg_speedup_x, cand_avg)
-
-        cand_ccs: Optional[float] = None
-        if m.get("ccs_pct") is not None:
-            cand_ccs = float(m["ccs_pct"])
-        else:
-            ccs_comps = [
-                float(m[k])
-                for k in ("ccs_decode_pct", "ccs_prefill_pct")
-                if m.get(k) is not None
-            ]
-            if ccs_comps:
-                cand_ccs = sum(ccs_comps) / len(ccs_comps)
-        if cand_ccs is not None:
-            best_ccs_pct = cand_ccs if best_ccs_pct is None else max(best_ccs_pct, cand_ccs)
+            cand_sp = float(m["avg_speedup_x"])
+        if cand_sp is not None and math.isfinite(cand_sp) and cand_sp > 0.0:
+            best_keep_speedup_x = cand_sp if best_keep_speedup_x is None else max(best_keep_speedup_x, cand_sp)
 
         if m.get("dynamic_target_x") is not None:
-            latest_dynamic_target_x = float(m["dynamic_target_x"])
+            dt_x = float(m["dynamic_target_x"])
+            # Dynamic target may NEVER be lowered below min_speedup_x unless already_opt
+            if math.isfinite(dt_x) and dt_x >= (1.0 if already_opt else min_speedup_x):
+                latest_dynamic_target_x = dt_x
 
-    remaining_clear_paths = int(entries[-1].get("remaining_clear_paths", 0) or 0) if entries else 0
+    # Auditable anti-deadlock escape hatches
+    veto_ok = any(
+        isinstance(e.get("custom_pivot_veto"), dict)
+        and bool(e["custom_pivot_veto"].get("blind_council_doc"))
+        and float(e["custom_pivot_veto"].get("amdahl_upside_x", 9.9)) < 1.25
+        for e in non_base_entries
+    )
+    council_exhausted_ok = any(
+        isinstance(e.get("blind_council_exhausted_receipt"), dict)
+        and bool(e["blind_council_exhausted_receipt"].get("council_doc"))
+        and int(e["blind_council_exhausted_receipt"].get("failed_killtests", 0) or 0) >= 1
+        and int(e.get("remaining_clear_paths", 1) or 0) == 0
+        for e in non_base_entries[-2:]
+    )
 
-    # Check tail for 3 consecutive KILLED waves across orthogonal categories
+    remaining_clear_paths = (
+        int(non_base_entries[-1]["remaining_clear_paths"])
+        if (non_base_entries and "remaining_clear_paths" in non_base_entries[-1] and non_base_entries[-1]["remaining_clear_paths"] is not None)
+        else (0 if not non_base_entries else int(non_base_entries[-1].get("remaining_clear_paths", 0) or 0))
+    )
+
     tail_kills = []
-    for e in reversed(entries):
+    for e in reversed(non_base_entries):
         if e.get("decision") == "KILL":
             tail_kills.append(e)
         else:
             break
-
-    orthogonal_kill_categories = {e.get("category") for e in tail_kills[:SATURATION_CONSECUTIVE_KILLS]}
+    orthogonal_kill_categories = {
+        e.get("category") for e in tail_kills[:SATURATION_CONSECUTIVE_KILLS] if e.get("category") in ALLOWED_CATEGORIES
+    }
     three_orthogonal_kills = (
         len(tail_kills) >= SATURATION_CONSECUTIVE_KILLS
         and len(orthogonal_kill_categories) >= SATURATION_CONSECUTIVE_KILLS
     )
-    dram_saturated = max_dram_pin >= SATURATION_DRAM_PCT
-    ccs_saturated = best_ccs_pct is not None and best_ccs_pct >= CCS_SATURATED_PCT
-    eff_target_x = latest_dynamic_target_x if latest_dynamic_target_x is not None else min_speedup_x
-    target_3x_met = already_opt or (best_avg_speedup_x is not None and best_avg_speedup_x >= eff_target_x)
 
-    # 3-Breaker Anti-Wheel-Spinning Circuit Breaker
+    dram_saturated = best_keep_dram_pin >= SATURATION_DRAM_PCT
+    ccs_saturated = best_keep_pair_min_ccs is not None and best_keep_pair_min_ccs >= CCS_SATURATED_PCT
+    eff_target_x = latest_dynamic_target_x if latest_dynamic_target_x is not None else min_speedup_x
+    target_3x_met = already_opt or (
+        best_keep_speedup_x is not None and best_keep_speedup_x >= eff_target_x
+    )
+
+    eff_min_waves = ALREADY_OPT_MIN_WAVES if already_opt else min_waves
+    eff_min_gpu_hrs = ALREADY_OPT_MIN_ACTIVE_GPU_HOURS if already_opt else min_gpu_hours
+    campaign_floor_met = (not enforce_campaign_floor) or (
+        waves_completed >= eff_min_waves and total_active_gpu_hours >= eff_min_gpu_hrs
+    )
+
+    # Hard custom-engine pivot lock (unless auditable ROI veto exists!)
+    custom_engine_pivot_required = (
+        best_keep_pair_min_ccs is not None
+        and best_keep_pair_min_ccs < CUSTOM_PIVOT_CCS_PCT
+        and not custom_engine_built
+        and not veto_ok
+    )
+
     breaker_tripped: Optional[str] = None
     pivot_required = False
-
-    # Breaker 1: Diminishing-returns velocity floor (last 2 consecutive KEEP waves < +3% & CCS >= 75%)
-    tail_keeps = [e for e in entries[-2:] if e.get("decision") == "KEEP"]
-    if (
-        len(entries) >= 2
-        and len(tail_keeps) == 2
-        and all("wave_gain_pct" in e.get("metrics", {}) for e in tail_keeps)
-        and all(float(e["metrics"]["wave_gain_pct"]) < 3.0 for e in tail_keeps)
-        and best_ccs_pct is not None
-        and best_ccs_pct >= CCS_DIMINISHING_FLOOR_PCT
-    ):
-        breaker_tripped = "diminishing_returns_velocity"
-
-    # Breaker 2: Orthogonal kill-test exhaustion
-    if breaker_tripped is None and three_orthogonal_kills and remaining_clear_paths == 0:
-        breaker_tripped = "orthogonal_kill_exhaustion"
-
-    # Breaker 3: Plateau pivot breaker (last 4 entries gain sum < +5% OR >= 4 GPU hrs < +5% while CCS < 85%)
-    if breaker_tripped is None and len(entries) >= 4:
-        last4 = entries[-4:]
-        if all("wave_gain_pct" in e.get("metrics", {}) for e in last4):
-            cum_gain = sum(float(e["metrics"]["wave_gain_pct"]) for e in last4)
-            cum_gpu_hrs = sum(float(e.get("metrics", {}).get("wave_active_gpu_hours", 0.0) or 0.0) for e in last4)
-            if (cum_gain < 5.0 or (cum_gpu_hrs >= 4.0 and cum_gain < 5.0)) and (
-                best_ccs_pct is None or best_ccs_pct < CCS_SATURATED_PCT
-            ):
-                breaker_tripped = "plateau_blind_council_pivot"
-                pivot_required = True
-
     reasons: List[str] = []
     should_stop = False
 
-    if breaker_tripped in ("diminishing_returns_velocity", "orthogonal_kill_exhaustion"):
+    # Priority 1: True single-config dual-regime >= 85% saturation bypass (never forces busywork!)
+    if ccs_saturated and remaining_clear_paths == 0 and (already_opt or target_3x_met or best_keep_speedup_x is None):
         should_stop = True
-        if breaker_tripped == "diminishing_returns_velocity":
+        reasons.append(
+            f"True silicon saturation reached on single KEEP config: min CCS={best_keep_pair_min_ccs:.1f}% >= "
+            f"{CCS_SATURATED_PCT:.0f}% with 0 clear paths remaining."
+        )
+    # Priority 2: Hard Custom-Engine Pivot Lock
+    elif custom_engine_pivot_required:
+        should_stop = False
+        pivot_required = True
+        breaker_tripped = "stock_engine_ceiling_pivot"
+        reasons.append(
+            f"HARD BLOCK (stock_engine_ceiling_pivot): best single-config min CCS={best_keep_pair_min_ccs:.1f}% "
+            f"< {CUSTOM_PIVOT_CCS_PCT:.0f}% with custom_engine_built=false — stock graduation FORBIDDEN. "
+            "Enter Phase 2A Custom Fused Bare-Metal Engine immediately (or record auditable custom_pivot_veto if Amdahl < 1.25x)!"
+        )
+    else:
+        tail_keeps = [e for e in non_base_entries[-2:] if e.get("decision") == "KEEP"]
+        b1_ready = (
+            len(non_base_entries) >= 2
+            and len(tail_keeps) == 2
+            and all("wave_gain_pct" in e.get("metrics", {}) for e in tail_keeps)
+            and all(0.0 <= float(e["metrics"]["wave_gain_pct"]) < 3.0 for e in tail_keeps)
+            and best_keep_pair_min_ccs is not None
+            and best_keep_pair_min_ccs >= CCS_DIMINISHING_FLOOR_PCT
+        )
+        b2_ready = three_orthogonal_kills and remaining_clear_paths == 0
+        b3_ready = False
+        if len(non_base_entries) >= 4:
+            last4 = non_base_entries[-4:]
+            # Sum KEEP-only gains (KILL/DEFER contribute 0.0 so a killed wave cannot suppress Breaker 3!)
+            cum_gain = sum(
+                float(e.get("metrics", {}).get("wave_gain_pct", 0.0) or 0.0)
+                for e in last4
+                if e.get("decision") == "KEEP"
+            )
+            cum_gpu_hrs = sum(float(e.get("metrics", {}).get("wave_active_gpu_hours", 0.0) or 0.0) for e in last4)
+            if (cum_gain < 5.0 or (cum_gpu_hrs >= 4.0 and cum_gain < 10.0)) and (
+                best_keep_pair_min_ccs is None or best_keep_pair_min_ccs < CCS_SATURATED_PCT
+            ):
+                b3_ready = True
+
+        # Priority 3: Mandatory Campaign Floor Lock
+        if not campaign_floor_met:
+            should_stop = False
+            reasons.append(
+                f"Campaign floor NOT yet met: waves={waves_completed}/{eff_min_waves}, "
+                f"active_gpu_hours={total_active_gpu_hours:.2f}/{eff_min_gpu_hrs:.2f}h — "
+                "continue multi-wave hill-climbing (unless single KEEP config hits >= 85% dual-regime CCS)!"
+            )
+            if b1_ready or b2_ready or b3_ready:
+                pivot_required = True
+                breaker_tripped = "plateau_blind_council_pivot"
+                reasons.append("Early plateau/kill streak before floor — run 10-min Blind Council pivot!")
+        # Anti-deadlock escape hatches (post-floor only)
+        elif veto_ok:
+            should_stop = True
+            breaker_tripped = "custom_pivot_veto_roi"
+            reasons.append("Graduated as STOCK_CAPPED_BY_ROI via auditable custom_pivot_veto (< 1.25x Amdahl upside).")
+        elif council_exhausted_ok and (custom_engine_built or best_keep_pair_min_ccs is None or best_keep_pair_min_ccs >= CUSTOM_PIVOT_CCS_PCT):
+            should_stop = True
+            breaker_tripped = "blind_council_exhausted"
+            reasons.append("Graduated via post-floor blind_council_exhausted_receipt (all kill-tests exhausted, 0 clear paths).")
+        elif b3_ready and not b1_ready:
+            breaker_tripped = "plateau_blind_council_pivot"
+            pivot_required = True
+            should_stop = False
+            reasons.append(
+                "Breaker 3 tripped (plateau_blind_council_pivot): freeze coding and run a 10-min Blind Council "
+                "paradigm audit (or attach blind_council_exhausted_receipt post-floor if genuinely maxed)!"
+            )
+        elif b1_ready:
+            breaker_tripped = "diminishing_returns_velocity"
+            should_stop = True
             reasons.append(
                 f"Breaker 1 tripped (diminishing_returns_velocity): last 2 KEEP waves < +3.0% "
-                f"at CCS={best_ccs_pct:.1f}% >= {CCS_DIMINISHING_FLOOR_PCT:.0f}% — graduate cleanly!"
+                f"at min CCS={best_keep_pair_min_ccs:.1f}% >= {CCS_DIMINISHING_FLOOR_PCT:.0f}% — graduate cleanly!"
             )
-        else:
+        elif b2_ready:
+            breaker_tripped = "orthogonal_kill_exhaustion"
+            should_stop = True
             reasons.append(
                 f"Breaker 2 tripped (orthogonal_kill_exhaustion): {SATURATION_CONSECUTIVE_KILLS} consecutive "
                 f"KILLED orthogonal waves ({sorted(orthogonal_kill_categories)}) with 0 clear paths remaining."
             )
-    elif pivot_required:
-        should_stop = False
-        reasons.append(
-            "Breaker 3 tripped (plateau_blind_council_pivot): PLATEAU BREAKER TRIPPED — freeze coding and "
-            "run a 10-min Blind Council paradigm audit before any more waves "
-            "(or graduate if no new paradigm passes a 15-min kill-test)!"
-        )
-    elif best_ccs_pct is not None and best_ccs_pct < CCS_UNDER_OPT_PCT:
-        should_stop = False
-        reasons.append(
-            f"CCS={best_ccs_pct:.1f}% < {CCS_UNDER_OPT_PCT:.0f}% (UNDER_OPTIMIZED) — "
-            "do NOT stop; attack structural step-functions!"
-        )
-    elif remaining_clear_paths > 0:
-        should_stop = False
-        reasons.append(
-            f"{remaining_clear_paths} clear improvement path(s) still open — do NOT stop; keep executing waves!"
-        )
-    elif (not already_opt) and (best_avg_speedup_x is not None) and (best_avg_speedup_x < eff_target_x):
-        should_stop = False
-        reasons.append(
-            f"Average speedup vs unmodified base model ({best_avg_speedup_x:.2f}x) < {eff_target_x:.2f}x "
-            "dynamic target — do NOT stop; continue multi-turn hill-climbing!"
-        )
-    else:
-        should_stop = dram_saturated or ccs_saturated or three_orthogonal_kills
-        if dram_saturated:
-            reasons.append(f"DRAM pin wall reached: {max_dram_pin:.1f}% >= {SATURATION_DRAM_PCT:.1f}%.")
-        if ccs_saturated:
-            reasons.append(f"CCS silicon saturation reached: {best_ccs_pct:.1f}% >= {CCS_SATURATED_PCT:.0f}%.")
-        if three_orthogonal_kills:
+        elif best_keep_pair_min_ccs is not None and best_keep_pair_min_ccs < CUSTOM_PIVOT_CCS_PCT:
+            should_stop = False
             reasons.append(
-                f"{SATURATION_CONSECUTIVE_KILLS} consecutive KILLED orthogonal waves "
-                f"({sorted(orthogonal_kill_categories)})."
+                f"min CCS={best_keep_pair_min_ccs:.1f}% < {CUSTOM_PIVOT_CCS_PCT:.0f}% (UNDER_OPTIMIZED) — "
+                "do NOT stop; attack structural step-functions or log blind_council_exhausted_receipt!"
             )
-        if not already_opt and best_avg_speedup_x is not None and best_avg_speedup_x >= eff_target_x:
-            reasons.append(f"Dynamic target >= {eff_target_x:.2f}x vs unmodified base model MET ({best_avg_speedup_x:.2f}x).")
+        elif remaining_clear_paths > 0:
+            should_stop = False
+            reasons.append(f"{remaining_clear_paths} clear improvement path(s) still open — keep executing waves!")
+        elif (not already_opt) and (best_keep_speedup_x is not None) and (best_keep_speedup_x < eff_target_x):
+            should_stop = False
+            reasons.append(
+                f"Speedup vs base ({best_keep_speedup_x:.2f}x) < {eff_target_x:.2f}x dynamic target — keep climbing!"
+            )
+        else:
+            should_stop = dram_saturated or ccs_saturated or three_orthogonal_kills
+            if dram_saturated:
+                reasons.append(f"DRAM pin wall reached: {best_keep_dram_pin:.1f}% >= {SATURATION_DRAM_PCT:.1f}%.")
+            if ccs_saturated:
+                reasons.append(f"CCS saturation reached: {best_keep_pair_min_ccs:.1f}% >= {CCS_SATURATED_PCT:.0f}%.")
+            if three_orthogonal_kills:
+                reasons.append(
+                    f"{SATURATION_CONSECUTIVE_KILLS} consecutive KILLED orthogonal waves "
+                    f"({sorted(orthogonal_kill_categories)})."
+                )
+            if not already_opt and best_keep_speedup_x is not None and best_keep_speedup_x >= eff_target_x:
+                reasons.append(f"Dynamic target >= {eff_target_x:.2f}x MET ({best_keep_speedup_x:.2f}x).")
 
     return {
         "should_stop": should_stop,
-        "max_dram_pin_pct": max_dram_pin,
-        "best_avg_speedup_vs_base_x": round(best_avg_speedup_x, 3) if best_avg_speedup_x is not None else None,
-        "best_ccs_pct": round(best_ccs_pct, 2) if best_ccs_pct is not None else None,
+        "max_dram_pin_pct": best_keep_dram_pin,
+        "best_avg_speedup_vs_base_x": round(best_keep_speedup_x, 3) if best_keep_speedup_x is not None else None,
+        "best_ccs_pct": round(best_keep_ccs_display, 2) if best_keep_ccs_display is not None else None,
+        "best_ccs_decode_pct": round(best_keep_ccs_decode, 2) if best_keep_ccs_decode is not None else None,
+        "best_ccs_prefill_pct": round(best_keep_ccs_prefill, 2) if best_keep_ccs_prefill is not None else None,
+        "best_min_ccs_pct": round(best_keep_pair_min_ccs, 2) if best_keep_pair_min_ccs is not None else None,
+        "custom_engine_built": custom_engine_built,
+        "custom_engine_pivot_required": custom_engine_pivot_required,
+        "waves_completed": waves_completed,
+        "min_waves_required": eff_min_waves if enforce_campaign_floor else 0,
+        "total_active_gpu_hours": round(total_active_gpu_hours, 3),
+        "min_gpu_hours_required": eff_min_gpu_hrs if enforce_campaign_floor else 0.0,
+        "campaign_floor_met": campaign_floor_met,
         "min_speedup_x": min_speedup_x,
         "effective_target_x": round(eff_target_x, 3),
         "baseline_already_optimized": already_opt,
@@ -376,19 +921,22 @@ def evaluate_aba_interleaved(
     *,
     secondary_before: Optional[Dict[str, float]] = None,
     secondary_cand: Optional[Dict[str, float]] = None,
-    max_regression_pct: float = 3.0,
-    min_samples: int = 6,
+    secondary_lower_is_better: Optional[Sequence[str]] = None,
+    max_regression_pct: float = ABA_HARD_MAX_REGRESSION_PCT,
+    min_samples: int = ABA_HARD_MIN_SAMPLES,
 ) -> Dict[str, Any]:
-    """Interleaved A/B/A (control -> candidate -> control) noise-control gate.
-
-    Adapted with credit from 0xSero's `sybil-solutions/inference-optimisation-skill`.
-    Accepts candidate ONLY if its median strictly beats BOTH flanking control medians
-    with >= `min_samples` per leg and no secondary metric regresses by > `max_regression_pct`.
-    """
+    """Interleaved A/B/A noise-control gate with NaN & metric-directionality guards."""
     errors: List[str] = []
+    min_s = max(ABA_HARD_MIN_SAMPLES, int(min_samples))
+    max_reg = min(ABA_HARD_MAX_REGRESSION_PCT, float(max_regression_pct))
+    lower_set = {str(k) for k in (secondary_lower_is_better or ())}
+
     for name, arr in (("ctrl_before", ctrl_before), ("candidate", candidate), ("ctrl_after", ctrl_after)):
-        if len(arr) < min_samples:
-            errors.append(f"{name} requires >= {min_samples} samples (got {len(arr)}).")
+        if len(arr) < min_s:
+            errors.append(f"{name} requires >= {min_s} samples (got {len(arr)}).")
+        for v in arr:
+            if not math.isfinite(float(v)) or float(v) <= 0.0:
+                errors.append(f"{name} contains non-finite or non-positive sample ({v!r}).")
 
     if errors:
         return {"passed": False, "errors": errors}
@@ -398,25 +946,32 @@ def evaluate_aba_interleaved(
     m_after = _median(ctrl_after)
     top_ctrl = max(m_before, m_after)
 
-    if m_cand <= top_ctrl:
+    if not math.isfinite(m_cand) or m_cand <= top_ctrl:
         errors.append(
             f"Candidate median {m_cand:.3f} did not beat BOTH flanking controls "
             f"(before={m_before:.3f}, after={m_after:.3f})."
         )
 
-    sec_regressions: List[str] = []
     if secondary_before and secondary_cand:
-        for k, bval in secondary_before.items():
-            if k not in secondary_cand or bval <= 0:
+        for k, bval_raw in secondary_before.items():
+            if k not in secondary_cand:
                 continue
+            bval = float(bval_raw)
             cval = float(secondary_cand[k])
-            reg_pct = ((bval - cval) / bval) * 100.0
-            if reg_pct > max_regression_pct:
-                sec_regressions.append(
-                    f"Secondary metric '{k}' regressed {reg_pct:.2f}% (> {max_regression_pct:.2f}% cap): "
+            if not (math.isfinite(bval) and math.isfinite(cval)):
+                errors.append(f"Secondary metric '{k}' has non-finite value.")
+                continue
+            if bval <= 0.0:
+                continue
+            if k in lower_set:
+                reg_pct = ((cval - bval) / bval) * 100.0  # higher latency/KLD/VRAM = regression
+            else:
+                reg_pct = ((bval - cval) / bval) * 100.0  # lower throughput = regression
+            if reg_pct > max_reg:
+                errors.append(
+                    f"Secondary metric '{k}' regressed {reg_pct:.2f}% (> {max_reg:.2f}% cap): "
                     f"{bval:.3f} -> {cval:.3f}."
                 )
-    errors.extend(sec_regressions)
 
     gain_pct = ((m_cand - top_ctrl) / top_ctrl) * 100.0 if top_ctrl > 0 else 0.0
     return {
@@ -425,34 +980,57 @@ def evaluate_aba_interleaved(
         "median_candidate": round(m_cand, 4),
         "median_ctrl_after": round(m_after, 4),
         "gain_vs_stronger_ctrl_pct": round(gain_pct, 2),
-        "min_samples": min_samples,
-        "max_regression_pct": max_regression_pct,
+        "min_samples": min_s,
+        "max_regression_pct": max_reg,
         "errors": errors,
     }
 
 
 def record_wave(workdir: Path, entry: Dict[str, Any]) -> Path:
-    metrics = entry.get("metrics", {})
+    decision = entry.get("decision")
+    if decision not in ALLOWED_DECISIONS:
+        raise ValueError(f"Invalid decision {decision!r}; must be one of {sorted(ALLOWED_DECISIONS)}.")
+    category = entry.get("category")
+    if category is not None and category not in ALLOWED_CATEGORIES:
+        raise ValueError(f"Invalid category {category!r}; must be one of {sorted(ALLOWED_CATEGORIES)}.")
+
+    existing = load_ledger(workdir)
+    wid = str(entry.get("wave_id", "")).strip()
+    if not wid:
+        raise ValueError("wave_id must be a non-empty string.")
+    if any(str(e.get("wave_id")) == wid for e in existing):
+        raise ValueError(f"Duplicate wave_id '{wid}' rejected (anti-padding rule).")
+
+    ts = str(entry.get("timestamp_utc") or dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
+    if existing and existing[-1].get("timestamp_utc") and ts < str(existing[-1]["timestamp_utc"]):
+        raise ValueError(f"Non-monotonic timestamp_utc '{ts}' < '{existing[-1]['timestamp_utc']}'.")
+
+    metrics = dict(entry.get("metrics", {}))
     normals = [
         float(metrics.get(k, 0.0) or 0.0)
         for k in ("normal_code_tps", "normal_prose_tps", "normal_reasoning_tps")
     ]
     if all(v > 0 for v in normals) and not metrics.get("normal_geomean_tps"):
         metrics["normal_geomean_tps"] = round((normals[0] * normals[1] * normals[2]) ** (1.0 / 3.0), 2)
-    entry["metrics"] = metrics
-    entry.setdefault("schema_version", "1.0")
-    entry.setdefault("timestamp_utc", dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
+
+    out_entry = dict(entry)
+    out_entry["metrics"] = metrics
+    out_entry["schema_version"] = "1.1"
+    out_entry["timestamp_utc"] = ts
+    out_entry["prev_entry_sha256"] = existing[-1].get("entry_sha256", "GENESIS") if existing else "GENESIS"
+    out_entry.pop("entry_sha256", None)
+    out_entry["entry_sha256"] = _entry_digest(out_entry)
 
     ledger_path = workdir / "waves_ledger.jsonl"
     with ledger_path.open("a", encoding="utf-8") as f:
-        f.write(json.dumps(entry) + "\n")
+        f.write(json.dumps(out_entry, allow_nan=False) + "\n")
     return ledger_path
 
 
 def cmd_init(args: argparse.Namespace) -> int:
     args.workdir.mkdir(parents=True, exist_ok=True)
     meta = {
-        "schema_version": "1.0",
+        "schema_version": "1.1",
         "created_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "staging_gpu_id": args.gpu_id,
     }
@@ -467,22 +1045,31 @@ def cmd_status(args: argparse.Namespace) -> int:
     st_ok = (args.workdir / "silicon_truth.json").exists()
     mx_ok = (args.workdir / "model_xray.json").exists()
     entries = load_ledger(args.workdir)
-    sat = evaluate_saturation(entries)
+    route = load_route_decision(args.workdir)
+    sat = evaluate_saturation(entries, route_decision=route)
 
     if not st_ok:
         next_phase = "Phase 0: Bare-Metal Silicon X-Ray (silicon_truth.json missing)"
     elif not mx_ok:
         next_phase = "Phase 1: Full Model, Weight & Engine X-Ray (model_xray.json missing)"
+    elif route is None:
+        next_phase = "Phase 1.0: Run check-route (route_decision.json missing)"
+    elif sat.get("custom_engine_pivot_required"):
+        next_phase = "Phase 2A: IMMEDIATE Custom Fused Bare-Metal Engine Pivot (min CCS < 65%)"
     elif sat["should_stop"]:
         next_phase = "Phase 4 Graduation: Empirical saturation reached — certify & promote!"
     else:
-        next_phase = "Phase 2/4: Adversarial Plan & Single-Lever AB Hill-Climbing"
+        next_phase = "Phase 2B/4: Multi-Wave Hill-Climbing & Single-Lever AB Loop"
 
     status = {
         "workdir": str(args.workdir),
         "phase0_silicon_truth": st_ok,
         "phase1_model_xray": mx_ok,
+        "route_decision": route["route"] if route else None,
         "waves_recorded": len(entries),
+        "waves_completed": sat["waves_completed"],
+        "total_active_gpu_hours": sat["total_active_gpu_hours"],
+        "custom_engine_built": sat["custom_engine_built"],
         "keeps": sum(1 for e in entries if e.get("decision") == "KEEP"),
         "kills": sum(1 for e in entries if e.get("decision") == "KILL"),
         "saturation": sat,
@@ -498,9 +1085,10 @@ def cmd_check_wave(args: argparse.Namespace) -> int:
         wave_id=args.wave,
         expected_hours=args.expected_hours,
         killtest_path=args.killtest,
+        category=args.category,
     )
     if ok:
-        print(f"[WAVE AUTHORIZED] '{args.wave}' cleared Phase 0/1 & kill-test gates.")
+        print(f"[WAVE AUTHORIZED] '{args.wave}' cleared Phase 0/1, route & kill-test gates.")
         return 0
     print(f"[WAVE BLOCKED] '{args.wave}' cannot start:", file=sys.stderr)
     for err in errors:
@@ -510,32 +1098,84 @@ def cmd_check_wave(args: argparse.Namespace) -> int:
 
 def cmd_record_wave(args: argparse.Namespace) -> int:
     payload = json.loads(args.entry.read_text(encoding="utf-8"))
-    if payload.get("decision") == "KEEP":
+    decision = payload.get("decision")
+    if decision not in ALLOWED_DECISIONS:
+        print(f"[RECORD BLOCKED] Invalid decision {decision!r}.", file=sys.stderr)
+        return 1
+    if decision == "KEEP":
+        for req in ("kld", "elf_vgpr_spills", "remaining_clear_paths"):
+            if req not in payload:
+                print(f"[RECORD BLOCKED] KEEP entry missing mandatory field '{req}'.", file=sys.stderr)
+                return 1
         ok, errors = validate_accounting(
             payload.get("metrics", {}),
             lossless_required=bool(payload.get("lossless_required", True)),
-            kld=float(payload.get("kld", 0.0)),
-            elf_vgpr_spills=int(payload.get("elf_vgpr_spills", 0)),
-            stochastic_temp=float(payload.get("stochastic_temp", 1.0)),
+            kld=payload["kld"],
+            elf_vgpr_spills=payload["elf_vgpr_spills"],
+            elf_sgpr_spills=payload.get("elf_sgpr_spills", 0),
+            elf_priv_bytes=payload.get("elf_priv_bytes", 0),
+            stochastic_temp=payload.get("stochastic_temp", 1.0),
+            cross_backend_parity=bool(payload.get("cross_backend_parity", False)),
+            top1_match_pct=payload.get("top1_match_pct"),
         )
         if not ok:
             print("[RECORD BLOCKED] KEEP decision violated quality/honesty gates:", file=sys.stderr)
             for err in errors:
                 print(f"  - {err}", file=sys.stderr)
             return 1
-    path = record_wave(args.workdir, payload)
-    print(f"[LEDGER OK] Recorded wave '{payload.get('wave_id')}' ({payload.get('decision')}) -> {path}")
+    try:
+        path = record_wave(args.workdir, payload)
+    except ValueError as exc:
+        print(f"[RECORD BLOCKED] {exc}", file=sys.stderr)
+        return 1
+    print(f"[LEDGER OK] Recorded wave '{payload.get('wave_id')}' ({decision}) -> {path}")
     return 0
 
 
 def cmd_check_stop(args: argparse.Namespace) -> int:
     entries = load_ledger(args.workdir)
+    route = load_route_decision(args.workdir)
+    # Clamp floors so CLI cannot silently zero out campaign commitments
+    eff_min_waves = max(DEFAULT_MIN_WAVES, int(args.min_waves))
+    eff_min_hrs = max(DEFAULT_MIN_ACTIVE_GPU_HOURS, float(args.min_gpu_hours))
+    eff_min_speedup = max(MIN_AMBITION_SPEEDUP_X, float(args.min_speedup_x))
     sat = evaluate_saturation(
         entries,
-        min_speedup_x=args.min_speedup_x,
-        baseline_already_optimized=args.already_optimized,
+        min_speedup_x=eff_min_speedup,
+        min_waves=eff_min_waves,
+        min_gpu_hours=eff_min_hrs,
+        enforce_campaign_floor=True,
+        route_decision=route,
     )
     print(json.dumps(sat, indent=2))
+    return 0 if sat["should_stop"] else 2
+
+
+def cmd_check_route(args: argparse.Namespace) -> int:
+    phys = load_xray_physics(args.workdir, precision_mode=args.precision_mode)
+    res = evaluate_engine_route(
+        dram_sust_gbs=phys["dram_sust_gbs"],
+        best_soaked_tops=phys["best_soaked_tops"],
+        active_weight_gb=phys["active_weight_gb"],
+        active_params_b=phys["active_params_b"],
+        stock_decode_tps=args.stock_decode_tps,
+        stock_prefill_tps=args.stock_prefill_tps,
+        stock_spec_tps=args.stock_spec_tps,
+        best_drafter_ec=args.best_drafter_ec,
+        drafter_min_ms=args.drafter_min_ms,
+        verify_batch_size=args.verify_batch_size,
+        kv_read_gb_per_step=args.kv_read_gb,
+        is_moe=phys["is_moe"],
+        expert_count=phys["expert_count"],
+        expert_used_count=phys["expert_used_count"],
+    )
+    res["best_opcode"] = phys["best_opcode"]
+    res["precision_mode"] = args.precision_mode
+    res["silicon_sha256_prefix"] = phys["silicon_sha256_prefix"]
+    res["model_xray_sha256_prefix"] = phys["model_xray_sha256_prefix"]
+    rp = args.workdir / "route_decision.json"
+    rp.write_text(json.dumps(res, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    print(json.dumps(res, indent=2))
     return 0
 
 
@@ -547,19 +1187,27 @@ def cmd_check_aba(args: argparse.Namespace) -> int:
         ctrl_after=data["ctrl_after"],
         secondary_before=data.get("secondary_before"),
         secondary_cand=data.get("secondary_cand"),
-        max_regression_pct=float(data.get("max_regression_pct", 3.0)),
-        min_samples=int(data.get("min_samples", 6)),
+        secondary_lower_is_better=data.get("secondary_lower_is_better"),
+        max_regression_pct=ABA_HARD_MAX_REGRESSION_PCT,
+        min_samples=ABA_HARD_MIN_SAMPLES,
     )
     print(json.dumps(res, indent=2))
     return 0 if res["passed"] else 1
 
 
 def cmd_check_target(args: argparse.Namespace) -> int:
+    phys = load_xray_physics(args.workdir, precision_mode=args.precision_mode)
+    if args.regime == "prefill":
+        comp_eff = 0.45 if phys["is_moe"] else 0.65
+        floor = (comp_eff * phys["best_soaked_tops"] * 1000.0) / (2.0 * phys["active_params_b"])
+    else:
+        floor = (0.90 * phys["dram_sust_gbs"]) / phys["active_weight_gb"]
     res = compute_dynamic_target(
         wave0_speed=args.wave0,
         practical_ceiling=args.ceiling,
         current_speed=args.current,
         ambition_guide_x=args.ambition_guide,
+        physics_ceiling_floor=floor,
     )
     print(json.dumps(res, indent=2))
     return 0
@@ -567,7 +1215,7 @@ def cmd_check_target(args: argparse.Namespace) -> int:
 
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Zero-Priors Inference Hill-Climbing state-machine & quality gate CLI."
+        description="Inference Doctor w/X-Ray v1.1.0 hardened state-machine & quality gate CLI."
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -580,36 +1228,52 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_st.add_argument("--workdir", type=Path, required=True)
     p_st.set_defaults(func=cmd_status)
 
-    p_cw = sub.add_parser("check-wave", help="Verify Phase 0/1 & kill-test gates before starting a wave")
+    p_rt = sub.add_parser(
+        "check-route",
+        help="Persist tamper-resistant route_decision.json (stock vs custom-fused engine)",
+    )
+    p_rt.add_argument("--workdir", type=Path, required=True)
+    p_rt.add_argument("--stock-decode-tps", type=float, required=True)
+    p_rt.add_argument("--stock-prefill-tps", type=float, required=True)
+    p_rt.add_argument("--stock-spec-tps", type=float, default=None)
+    p_rt.add_argument("--best-drafter-ec", type=float, default=1.0)
+    p_rt.add_argument("--drafter-min-ms", type=float, default=0.0)
+    p_rt.add_argument("--verify-batch-size", type=int, default=1)
+    p_rt.add_argument("--kv-read-gb", type=float, default=0.0)
+    p_rt.add_argument("--precision-mode", default="auto")
+    p_rt.set_defaults(func=cmd_check_route)
+
+    p_cw = sub.add_parser("check-wave", help="Verify Phase 0/1, route lock & kill-test gates")
     p_cw.add_argument("--workdir", type=Path, required=True)
     p_cw.add_argument("--wave", required=True)
     p_cw.add_argument("--expected-hours", type=float, default=1.0)
     p_cw.add_argument("--killtest", type=Path, default=None)
+    p_cw.add_argument("--category", default=None)
     p_cw.set_defaults(func=cmd_check_wave)
 
-    p_rw = sub.add_parser("record-wave", help="Validate & append a wave entry JSON to waves_ledger.jsonl")
+    p_rw = sub.add_parser("record-wave", help="Validate & hash-chain append a wave entry to waves_ledger.jsonl")
     p_rw.add_argument("--workdir", type=Path, required=True)
     p_rw.add_argument("--entry", type=Path, required=True)
     p_rw.set_defaults(func=cmd_record_wave)
 
-    p_cs = sub.add_parser("check-stop", help="Evaluate empirical silicon saturation & >=3.0x-vs-base stop criteria")
+    p_cs = sub.add_parser("check-stop", help="Evaluate Pareto split-regime CCS, custom-engine lock & floors")
     p_cs.add_argument("--workdir", type=Path, required=True)
     p_cs.add_argument("--min-speedup-x", type=float, default=MIN_AMBITION_SPEEDUP_X)
-    p_cs.add_argument(
-        "--already-optimized",
-        action="store_true",
-        help="Set ONLY if starting from an already-optimized stack rather than an unmodified stock base model.",
-    )
+    p_cs.add_argument("--min-waves", type=int, default=DEFAULT_MIN_WAVES)
+    p_cs.add_argument("--min-gpu-hours", type=float, default=DEFAULT_MIN_ACTIVE_GPU_HOURS)
     p_cs.set_defaults(func=cmd_check_stop)
 
     p_aba = sub.add_parser("check-aba", help="Validate interleaved A/B/A control-candidate-control sweep")
     p_aba.add_argument("--input", type=Path, required=True)
     p_aba.set_defaults(func=cmd_check_aba)
 
-    p_tgt = sub.add_parser("check-target", help="Compute X-Ray-anchored dynamic target & Ceiling Capture Score (CCS)")
-    p_tgt.add_argument("--wave0", type=float, required=True, help="Unmodified Wave-0 base speed")
-    p_tgt.add_argument("--ceiling", type=float, required=True, help="Phase-0/1 practical silicon ceiling (C_practical)")
-    p_tgt.add_argument("--current", type=float, default=None, help="Current live measured speed")
+    p_tgt = sub.add_parser("check-target", help="Compute X-Ray-anchored dynamic target & CCS (anti-sandbagging)")
+    p_tgt.add_argument("--workdir", type=Path, required=True)
+    p_tgt.add_argument("--regime", choices=["decode", "prefill"], default="decode")
+    p_tgt.add_argument("--precision-mode", default="auto")
+    p_tgt.add_argument("--wave0", type=float, required=True)
+    p_tgt.add_argument("--ceiling", type=float, required=True)
+    p_tgt.add_argument("--current", type=float, default=None)
     p_tgt.add_argument("--ambition-guide", type=float, default=MIN_AMBITION_SPEEDUP_X)
     p_tgt.set_defaults(func=cmd_check_target)
 

@@ -7,14 +7,21 @@
 - **Serialized GPU Lock & Memory Watchdog *(0xSero safety discipline)*:** Serialize every GPU job through `scripts/gpu_guard.py run --lock-file <lock>` and check host RAM + `>= 1.5 GiB` VRAM headroom via `gpu_guard.py check-mem` before launching heavy jobs.
 - **Automatic Revert & Negative-Knowledge Ledger:** Any wave failing a gate, regressing a domain, or delivering `< +1.0%` confirmed gain for non-trivial complexity is automatically reverted and appended to `waves_ledger.jsonl` with `decision`, `metrics`, and `failure_mechanism`.
 
-## 2. X-Ray-Anchored `CCS` Saturation & 3-Breaker Stopping Criteria (When to Graduate)
-Use `hillclimb_gate.py check-target` and `check-stop` to balance ambition against measured silicon limits:
+## 2. Split-Regime `CCS`, Mandatory Campaign Floor & Hard No-Stock-Graduation Lock
+Use `hillclimb_gate.py check-route`, `check-target`, and `check-stop` to enforce a relentless multi-wave, multi-hour campaign anchored to measured silicon:
+- **Split-Regime `CCS` (Pareto-Consistent Single Config):** Always log `ccs_decode_pct` and `ccs_prefill_pct` separately; gates evaluate `min(ccs_decode_pct, ccs_prefill_pct)` on a **single `KEEP` config** (never `KILL` waves, never cross-wave max-mixing!).
+- **Anti-Deadlock Escape Hatches (Post-Floor, Auditable Only):**
+  - `custom_pivot_veto` (`blind_council_doc` + `amdahl_upside_x < 1.25`) → graduates labeled `STOCK_CAPPED_BY_ROI` when a full rewrite is objectively not worth the latency upside.
+  - `blind_council_exhausted_receipt` (`council_doc` + `failed_killtests >= 1` + `remaining_clear_paths == 0`) → lets a custom engine that hits a genuine driver/compiler defect `< 75%` CCS graduate cleanly instead of deadlocking.
+- **Anti-Ceiling-Sandbagging:** Pass `--workdir` to `check-target` and use `check-route` so ceilings derive straight from `silicon_truth.json` + `model_xray.json` (manual ceilings `< 85%` of the physics floor are rejected).
+- **True Dual-Regime Saturation Bypass:** Graduate early **only** when **`min(ccs_decode_pct, ccs_prefill_pct) >= 85%`** AND `remaining_clear_paths == 0` AND dynamic target is met (never pad fake waves once truly saturated!).
+- **Hard Custom-Engine Pivot Lock:** If `min CCS < 65%` and `custom_engine_built == false`, **`check-stop` refuses graduation (`should_stop: false`)** — overriding Breaker 1, Breaker 2, and `remaining_clear_paths == 0`. Pivot immediately into Phase 2A!
+- **Mandatory Campaign Floor:** Default **`>= 12` non-`BASE` waves AND `>= 2.5` active GPU hours** (`4` waves / `0.5 h` ONLY if `baseline_already_optimized: true`). Before the floor is met, Breaker 1/2 **cannot** stop the run — they trigger a 10-min `blind-council` paradigm pivot instead!
 - **Dynamic Target Tiers (vs unmodified Wave-0 base):** `R_phys >= 3.0× -> max(3.0×, 0.80×R_phys)`; `1.5×–3.0× -> 0.85×R_phys`; `< 1.5× -> 0.90×R_phys`.
-- **Ceiling Capture Score (`CCS = current / C_practical`):** `< 70%` **NEVER stop** · `70%–85%` keep climbing · **`>= 85%`** (+ `remaining_clear_paths == 0`) **graduate**.
-- **3-Breaker Anti-Wheel-Spinning Circuit Breaker:**
-  1. **Velocity Floor:** Last 2 consecutive `KEEP` waves each add `< +3.0%` AND `CCS >= 75%` → graduate cleanly.
-  2. **Orthogonal Kill Exhaustion:** **3 consecutive orthogonal single-lever waves** fail their 15-min kill-tests with `remaining_clear_paths == 0`.
-  3. **Plateau Pivot Breaker:** 4 consecutive waves / 4 active GPU hrs add `< +5.0%` cumulative gain while `CCS < 85%` → freeze coding & run a 10-min `blind-council` paradigm audit!
+- **Post-Floor 3-Breaker Anti-Wheel-Spinning Circuit Breaker:**
+  1. **Velocity Floor:** Last 2 consecutive `KEEP` waves each add `< +3.0%` AND `min CCS >= 75%` → graduate cleanly.
+  2. **Orthogonal Kill Exhaustion:** **3 consecutive orthogonal single-lever waves** fail their 15-min kill-tests with `remaining_clear_paths == 0` (strictly post-custom if custom pivot was required).
+  3. **Plateau Pivot Breaker:** 4 consecutive waves / `>= 4.0` active GPU hrs add `< +5.0%` cumulative gain while `min CCS < 85%` → freeze coding & run a 10-min `blind-council` paradigm audit!
 - **Physical Saturation Signals:**
   - Verify sustains **`>= 90–95%` of Phase-0 M1 sustained DRAM floor**; prefill GEMMs sustain **`>= 85–90%` of Phase-0 M2 soaked native opcode peak**.
 
@@ -27,4 +34,4 @@ Use `hillclimb_gate.py check-target` and `check-stop` to balance ambition agains
    - Snapshots current GPU-0 production binaries, kernels, configs, and SHA-256 manifest into `rollbacks/rollback_<UTC_TS>/` with a 1-command rollback script.
    - Stages immutable versioned binaries & verifies SHA-256 checksums (never overwriting memory-mapped `.hsaco`/`.gguf` files in place).
    - Atomically swaps the GPU-0 service pointer and executes a **60-second live health + coding + tool-call smoke test** (auto-rolling back on any failure).
-3. Clean up multi-GB temporary capture dumps (`.idpk`/`.itp1`/rejected `.gguf`), preserve `SILICON_REPORT.md`, `MODEL_XRAY_DOSSIER.md`, `waves_ledger.jsonl`, and `cert_summary.json`.
+4. Clean up multi-GB temporary capture dumps (`.idpk`/`.itp1`/rejected `.gguf`), preserve `SILICON_REPORT.md`, `MODEL_XRAY_DOSSIER.md`, `route_decision.json`, `waves_ledger.jsonl`, and `cert_summary.json`.

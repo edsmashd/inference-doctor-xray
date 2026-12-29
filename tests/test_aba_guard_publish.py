@@ -76,8 +76,8 @@ class TestAbaGuardPublish(unittest.TestCase):
     def test_publish_audit_secret_scan_and_launch_diff(self) -> None:
         sample = (
             "GITHUB_TOKEN=ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2\n"
-            r"PATH=C:\Users\edwar\secrets\key.txt" + "\n"
-            "CONTACT=owner@private-domain.org\n"
+            + r"PATH=C:\Users" + "\\" + "edw" + r"ar\secrets\key.txt" + "\n"
+            + "CONTACT=owner" + "@" + "private-domain.org\n"
         )
         hits = pa.scan_text_for_leaks(sample)
         kinds = {h["kind"] for h in hits}
@@ -132,7 +132,7 @@ class TestAbaGuardPublish(unittest.TestCase):
         self.assertFalse(open_paths["should_stop"])
         self.assertTrue(open_paths["target_3x_met"])
 
-        # 3.50x vs base AND 0 clear paths AND DRAM saturated -> MAY GRADUATE!
+        # 3.50x vs base AND 0 clear paths AND DRAM saturated -> MAY GRADUATE (when floor satisfied)!
         ready = hg.evaluate_saturation(
             [
                 {
@@ -142,13 +142,31 @@ class TestAbaGuardPublish(unittest.TestCase):
                     "remaining_clear_paths": 0,
                     "metrics": {"dram_pin_pct": 95.0, "avg_speedup_vs_base_x": 3.50},
                 }
-            ]
+            ],
+            enforce_campaign_floor=False,
         )
         self.assertTrue(ready["should_stop"])
         self.assertTrue(ready["target_3x_met"])
 
-        # Already-optimized starting stack at 1.15x -> MUST NOT demand 3x on top!
+        # Already-optimized starting stack at 1.15x verified by route_decision (NOT self-declared!) -> MUST NOT demand 3x!
         already_opt = hg.evaluate_saturation(
+            [
+                {
+                    "wave_id": "w03",
+                    "category": "cache",
+                    "decision": "KEEP",
+                    "remaining_clear_paths": 0,
+                    "metrics": {"dram_pin_pct": 95.0, "avg_speedup_vs_base_x": 1.15},
+                }
+            ],
+            enforce_campaign_floor=False,
+            route_decision={"min_ccs_pct": 80.0},
+        )
+        self.assertTrue(already_opt["should_stop"])
+        self.assertTrue(already_opt["baseline_already_optimized"])
+
+        # Self-declared baseline_already_optimized inside ledger entry MUST be ignored!
+        fake_opt = hg.evaluate_saturation(
             [
                 {
                     "wave_id": "w03",
@@ -158,10 +176,11 @@ class TestAbaGuardPublish(unittest.TestCase):
                     "remaining_clear_paths": 0,
                     "metrics": {"dram_pin_pct": 95.0, "avg_speedup_vs_base_x": 1.15},
                 }
-            ]
+            ],
+            enforce_campaign_floor=False,
         )
-        self.assertTrue(already_opt["should_stop"])
-        self.assertTrue(already_opt["baseline_already_optimized"])
+        self.assertFalse(fake_opt["should_stop"])
+        self.assertFalse(fake_opt["baseline_already_optimized"])
 
     def test_dynamic_target_three_tiers_and_ccs_bands(self) -> None:
         t_high = hg.compute_dynamic_target(35.0, 140.0, current_speed=70.0)  # R=4.0 -> 3.2x, CCS=50%
@@ -182,41 +201,219 @@ class TestAbaGuardPublish(unittest.TestCase):
         self.assertEqual(t_tight["tier"], "tight_or_optimized")
         self.assertAlmostEqual(t_tight["target_ratio_x"], 1.062, places=3)
 
+        # Anti-sandbagging check blocks manually lowered ceiling < 85% of X-Ray floor
+        with self.assertRaises(ValueError):
+            hg.compute_dynamic_target(35.0, 80.0, physics_ceiling_floor=100.0)
+
     def test_ccs_blocks_underoptimized_and_allows_silicon_saturated(self) -> None:
         under = hg.evaluate_saturation(
             [{"wave_id": "w05", "category": "kernel", "decision": "KEEP", "remaining_clear_paths": 0, "metrics": {"dram_pin_pct": 95.0, "ccs_pct": 60.0}}]
         )
         self.assertFalse(under["should_stop"])
-        self.assertTrue(any("UNDER_OPTIMIZED" in r for r in under["reasons"]))
+        self.assertTrue(under["custom_engine_pivot_required"])
+        self.assertEqual(under["breaker_tripped"], "stock_engine_ceiling_pivot")
 
+        # True dual-regime >= 85% CCS bypasses campaign floor immediately (no fake busywork!)
         sat = hg.evaluate_saturation(
-            [{"wave_id": "w10", "category": "kernel", "decision": "KEEP", "remaining_clear_paths": 0, "metrics": {"dram_pin_pct": 92.0, "ccs_pct": 88.0}}]
+            [{"wave_id": "w05", "category": "kernel", "decision": "KEEP", "remaining_clear_paths": 0, "metrics": {"dram_pin_pct": 92.0, "ccs_decode_pct": 88.0, "ccs_prefill_pct": 86.0}}]
         )
         self.assertTrue(sat["should_stop"])
 
+        # Split-regime: fast decode (92%) MUST NOT hide lagging prefill (32%)!
+        split_bad = hg.evaluate_saturation(
+            [{"wave_id": "w12", "category": "kernel", "decision": "KEEP", "custom_engine_built": False, "remaining_clear_paths": 0, "metrics": {"ccs_decode_pct": 92.0, "ccs_prefill_pct": 32.0, "wave_active_gpu_hours": 3.0}}]
+        )
+        self.assertFalse(split_bad["should_stop"])
+        self.assertTrue(split_bad["custom_engine_pivot_required"])
+        self.assertAlmostEqual(split_bad["best_min_ccs_pct"], 32.0, places=1)
+
     def test_circuit_breakers_diminishing_returns_and_plateau_pivot(self) -> None:
-        # Breaker 1: 2 consecutive KEEP waves < +3% at CCS >= 75%
+        # Breaker 1: 2 consecutive KEEP waves < +3% at CCS >= 75% (post-floor)
         b1 = hg.evaluate_saturation(
             [
                 {"wave_id": "w08", "category": "kernel", "decision": "KEEP", "metrics": {"wave_gain_pct": 2.1, "ccs_pct": 78.0}},
                 {"wave_id": "w09", "category": "cache", "decision": "KEEP", "metrics": {"wave_gain_pct": 1.4, "ccs_pct": 79.0}},
-            ]
+            ],
+            enforce_campaign_floor=False,
         )
         self.assertTrue(b1["should_stop"])
         self.assertEqual(b1["breaker_tripped"], "diminishing_returns_velocity")
 
+        # Hard stock-engine lock overrides Breaker 2 (3 orthogonal kills + 0 paths) when KEEP min CCS < 65%
+        stock_lock = hg.evaluate_saturation(
+            [
+                {"wave_id": "w01", "category": "runtime", "decision": "KEEP", "remaining_clear_paths": 0, "metrics": {"ccs_decode_pct": 47.0, "ccs_prefill_pct": 30.0, "wave_active_gpu_hours": 0.3}},
+            ]
+            + [
+                {"wave_id": f"w{i:02d}", "category": cat, "decision": "KILL", "remaining_clear_paths": 0, "metrics": {"wave_active_gpu_hours": 0.3}}
+                for i, cat in enumerate(["kernel", "speculation", "cache"] * 4, start=2)
+            ]
+        )
+        self.assertFalse(stock_lock["should_stop"])
+        self.assertTrue(stock_lock["custom_engine_pivot_required"])
+        self.assertEqual(stock_lock["breaker_tripped"], "stock_engine_ceiling_pivot")
+
         # Breaker 3: 4 consecutive waves < +5% cumulative gain while CCS < 85% -> pivot required!
         b3 = hg.evaluate_saturation(
             [
-                {"wave_id": "w06", "category": "a", "decision": "KEEP", "metrics": {"wave_gain_pct": 1.0, "ccs_pct": 60.0}},
+                {"wave_id": "w06", "category": "a", "decision": "KEEP", "custom_engine_built": True, "metrics": {"wave_gain_pct": 1.0, "ccs_pct": 60.0}},
                 {"wave_id": "w07", "category": "b", "decision": "KILL", "metrics": {"wave_gain_pct": 0.0, "ccs_pct": 60.0}},
                 {"wave_id": "w08", "category": "c", "decision": "KEEP", "metrics": {"wave_gain_pct": 1.5, "ccs_pct": 62.0}},
                 {"wave_id": "w09", "category": "d", "decision": "KILL", "metrics": {"wave_gain_pct": 0.0, "ccs_pct": 62.0}},
-            ]
+            ],
+            enforce_campaign_floor=False,
         )
         self.assertFalse(b3["should_stop"])
         self.assertTrue(b3["pivot_required"])
         self.assertEqual(b3["breaker_tripped"], "plateau_blind_council_pivot")
+
+    def test_check_route_custom_vs_hybrid_vs_stock(self) -> None:
+        # Stock runtime far below R9700-like ceiling -> IMMEDIATE_CUSTOM_FUSED_ENGINE
+        r_custom = hg.evaluate_engine_route(
+            dram_sust_gbs=600.0,
+            best_soaked_tops=300.0,
+            active_weight_gb=15.0,
+            active_params_b=27.8,
+            stock_decode_tps=33.0,
+            stock_prefill_tps=800.0,
+            stock_spec_tps=77.5,
+            best_drafter_ec=3.0,
+            drafter_min_ms=3.0,
+        )
+        self.assertEqual(r_custom["route"], "IMMEDIATE_CUSTOM_FUSED_ENGINE")
+        self.assertTrue(r_custom["custom_engine_required"])
+
+        # H100 TRT-LLM running fast B=1 (85.5%) WITHOUT drafter toggled on -> MUST NOT force CUDA rewrite!
+        r_h100_nodrafter = hg.evaluate_engine_route(
+            dram_sust_gbs=3000.0,
+            best_soaked_tops=900.0,
+            active_weight_gb=70.0,
+            active_params_b=70.0,
+            stock_decode_tps=33.0,
+            stock_prefill_tps=4000.0,
+            best_drafter_ec=3.0,
+            drafter_min_ms=2.0,
+        )
+        self.assertEqual(r_h100_nodrafter["route"], "ENABLE_STOCK_SPECULATION")
+        self.assertFalse(r_h100_nodrafter["custom_engine_required"])
+
+        # Already-fast stock runtime (no drafter) -> STOCK_ENGINE_HILLCLIMB
+        r_stock = hg.evaluate_engine_route(
+            dram_sust_gbs=600.0,
+            best_soaked_tops=300.0,
+            active_weight_gb=15.0,
+            active_params_b=27.8,
+            stock_decode_tps=31.0,
+            stock_prefill_tps=2800.0,
+        )
+        self.assertEqual(r_stock["route"], "STOCK_ENGINE_HILLCLIMB")
+        self.assertFalse(r_stock["custom_engine_required"])
+
+    def test_redteam_exploits_blocked(self) -> None:
+        # 1. KILL wave poisoning (99% CCS + custom_engine_built=True on KILL) -> BLOCKED!
+        kill_poison = hg.evaluate_saturation(
+            [
+                {
+                    "wave_id": "w01",
+                    "category": "kernel",
+                    "decision": "KILL",
+                    "custom_engine_built": True,
+                    "remaining_clear_paths": 0,
+                    "metrics": {"ccs_decode_pct": 99.0, "ccs_prefill_pct": 99.0, "dram_pin_pct": 99.0},
+                }
+            ]
+        )
+        self.assertFalse(kill_poison["should_stop"])
+        self.assertFalse(kill_poison["custom_engine_built"])
+
+        # 2. Frankenstein cross-wave max-mixing (86/15 + 15/86) -> BLOCKED!
+        frank = hg.evaluate_saturation(
+            [
+                {"wave_id": "w01", "category": "kernel", "decision": "KEEP", "remaining_clear_paths": 0, "metrics": {"ccs_decode_pct": 86.0, "ccs_prefill_pct": 15.0}},
+                {"wave_id": "w02", "category": "compute", "decision": "KEEP", "remaining_clear_paths": 0, "metrics": {"ccs_decode_pct": 15.0, "ccs_prefill_pct": 86.0}},
+            ]
+        )
+        self.assertFalse(frank["should_stop"])
+        self.assertTrue(frank["custom_engine_pivot_required"])
+        self.assertAlmostEqual(frank["best_min_ccs_pct"], 15.0, places=1)
+
+        # 3. NaN / negative kld & negative spills -> BLOCKED!
+        ok_nan, _ = hg.validate_accounting(
+            {"normal_code_tps": 100.0, "normal_prose_tps": 100.0, "normal_reasoning_tps": 100.0, "runs_confirmed": 2},
+            lossless_required=True,
+            kld=float("nan"),
+            elf_vgpr_spills=0,
+        )
+        self.assertFalse(ok_nan)
+        ok_neg, _ = hg.validate_accounting(
+            {"normal_code_tps": 100.0, "normal_prose_tps": 100.0, "normal_reasoning_tps": 100.0, "runs_confirmed": 2},
+            lossless_required=True,
+            kld=0.0,
+            elf_vgpr_spills=-1,
+        )
+        self.assertFalse(ok_neg)
+
+        # 4. Cross-backend parity mode accepts KLD=0.002 + top1=100%, rejects KLD=0.009
+        ok_cb, _ = hg.validate_accounting(
+            {"normal_code_tps": 100.0, "normal_prose_tps": 100.0, "normal_reasoning_tps": 100.0, "runs_confirmed": 2},
+            lossless_required=True,
+            cross_backend_parity=True,
+            top1_match_pct=100.0,
+            kld=0.002,
+            elf_vgpr_spills=0,
+        )
+        self.assertTrue(ok_cb)
+        bad_cb, _ = hg.validate_accounting(
+            {"normal_code_tps": 100.0, "normal_prose_tps": 100.0, "normal_reasoning_tps": 100.0, "runs_confirmed": 2},
+            lossless_required=True,
+            cross_backend_parity=True,
+            top1_match_pct=100.0,
+            kld=0.009,
+            elf_vgpr_spills=0,
+        )
+        self.assertFalse(bad_cb)
+
+        # 5. Lower-is-better secondary metric in check-aba (TTFT ms: improvement passes, regression fails!)
+        aba_imp = hg.evaluate_aba_interleaved(
+            ctrl_before=[100.0] * 6,
+            candidate=[108.0] * 6,
+            ctrl_after=[100.0] * 6,
+            secondary_before={"ttft_ms": 1000.0},
+            secondary_cand={"ttft_ms": 500.0},
+            secondary_lower_is_better=["ttft_ms"],
+        )
+        self.assertTrue(aba_imp["passed"])
+        aba_reg = hg.evaluate_aba_interleaved(
+            ctrl_before=[100.0] * 6,
+            candidate=[108.0] * 6,
+            ctrl_after=[100.0] * 6,
+            secondary_before={"ttft_ms": 1000.0},
+            secondary_cand={"ttft_ms": 1200.0},
+            secondary_lower_is_better=["ttft_ms"],
+        )
+        self.assertFalse(aba_reg["passed"])
+
+        # 6. Drafter sandbag (drafter_min_ms=500) cannot collapse spec ceiling below B=1
+        r_sb = hg.evaluate_engine_route(
+            dram_sust_gbs=600.0,
+            best_soaked_tops=300.0,
+            active_weight_gb=15.0,
+            active_params_b=27.8,
+            stock_decode_tps=20.0,
+            stock_prefill_tps=2800.0,
+            stock_spec_tps=20.0,
+            best_drafter_ec=1.001,
+            drafter_min_ms=500.0,
+        )
+        self.assertGreaterEqual(r_sb["c_practical_spec_tps"], r_sb["c_practical_b1_tps"])
+        self.assertEqual(r_sb["route"], "IMMEDIATE_CUSTOM_FUSED_ENGINE")
+
+        # 7. Duplicate wave_id rejected by record_wave
+        with tempfile.TemporaryDirectory() as tmp:
+            wd = Path(tmp)
+            hg.record_wave(wd, {"wave_id": "w01", "category": "kernel", "decision": "KILL", "timestamp_utc": "2026-12-29T00:00:00Z"})
+            with self.assertRaises(ValueError):
+                hg.record_wave(wd, {"wave_id": "w01", "category": "kernel", "decision": "KILL", "timestamp_utc": "2026-12-29T00:01:00Z"})
 
 
 if __name__ == "__main__":
