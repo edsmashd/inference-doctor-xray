@@ -1,0 +1,15 @@
+{
+  "name": "inference-doctor-xray",
+  "displayName": "Inference Doctor w/X-Ray",
+  "version": "1.0.0",
+  "description": "Inference Doctor w/X-Ray — Zero-assumptions, full-knowledge LLM/VLM inference hill-climbing across bare-metal GPU silicon, weights, quantization, KV compression, and speculative decoding. Enforces Phase 0 Silicon X-Ray, Phase 1 Model/Engine X-Ray, Phase 2 blinded multi-agent stress-testing + 5-15 min kill-tests, Phase 3 immutable anti-hallucination quality gates, and Phase 4 single-lever AB optimization to empirical saturation with atomic production promotion.",
+  "author": {
+    "name": "Edward Ashdown (edsmashd)"
+  },
+  "suggestedPrompts": [
+    "Run Phase 0 bare-metal silicon X-Ray and Phase 1 full model/weight X-Ray before starting inference optimization",
+    "Audit our current inference bottlenecks with a 2-round blinded multi-agent stress test and rank lossless levers by EV/hour",
+    "Run a 5-minute rotating-buffer standalone kill-test and 0-spill ELF audit before integrating this new GPU kernel",
+    "Certify this candidate build across KLD, BFCL 0/0 leaks, RULER full-context, GSM8K, and paired HumanEval, then promote atomically"
+  ]
+}

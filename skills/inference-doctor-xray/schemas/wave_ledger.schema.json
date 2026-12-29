@@ -1,0 +1,52 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/edsmashd/inference-doctor-xray/schemas/wave_ledger.schema.json",
+  "title": "WaveLedgerEntry",
+  "description": "Single-lever wave record stored line-by-line in waves_ledger.jsonl.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "timestamp_utc",
+    "wave_id",
+    "category",
+    "lever",
+    "expected_hours",
+    "killtest_passed",
+    "lossless_required",
+    "kld",
+    "elf_vgpr_spills",
+    "decision"
+  ],
+  "properties": {
+    "schema_version": { "type": "string", "const": "1.0" },
+    "timestamp_utc": { "type": "string" },
+    "wave_id": { "type": "string", "minLength": 1 },
+    "category": {
+      "type": "string",
+      "enum": ["memory", "compute", "kernel", "speculation", "quantization", "cache", "runtime", "scheduling"]
+    },
+    "lever": { "type": "string", "minLength": 3 },
+    "expected_hours": { "type": "number", "minimum": 0 },
+    "killtest_passed": { "type": "boolean" },
+    "killtest_artifact": { "type": "string" },
+    "lossless_required": { "type": "boolean" },
+    "kld": { "type": "number", "minimum": 0 },
+    "elf_vgpr_spills": { "type": "integer", "minimum": 0 },
+    "metrics": {
+      "type": "object",
+      "properties": {
+        "normal_code_tps": { "type": "number", "minimum": 0 },
+        "normal_prose_tps": { "type": "number", "minimum": 0 },
+        "normal_reasoning_tps": { "type": "number", "minimum": 0 },
+        "normal_geomean_tps": { "type": "number", "minimum": 0 },
+        "tool_call_tps": { "type": "number", "minimum": 0 },
+        "prefill_4k_tps": { "type": "number", "minimum": 0 },
+        "runs_confirmed": { "type": "integer", "minimum": 1 },
+        "dram_pin_pct": { "type": "number", "minimum": 0, "maximum": 100 }
+      }
+    },
+    "decision": { "type": "string", "enum": ["KEEP", "KILL", "DEFER"] },
+    "failure_mechanism": { "type": "string" },
+    "notes": { "type": "string" }
+  }
+}

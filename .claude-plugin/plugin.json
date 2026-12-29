@@ -1,0 +1,24 @@
+{
+  "name": "inference-doctor-xray",
+  "displayName": "Inference Doctor w/X-Ray",
+  "version": "1.0.0",
+  "description": "Inference Doctor w/X-Ray — Zero-assumptions, full-knowledge LLM/VLM inference hill-climbing skill: Phase 0 Bare-Metal Silicon X-Ray, Phase 1 Model/Weight/Engine X-Ray, Phase 2 Blinded Multi-Agent Planning & 5-15 Min Kill-Tests, Phase 3 Immutable Anti-Hallucination & Honest-Benchmarking Gates, and Phase 4 Single-Lever AB Loop to Empirical Saturation with Atomic Promotion.",
+  "author": {
+    "name": "Edward Ashdown (edsmashd)"
+  },
+  "license": "LicenseRef-MITNC-1.0",
+  "keywords": [
+    "llm-inference",
+    "hill-climbing",
+    "gpu-optimization",
+    "rocm",
+    "cuda",
+    "rdna4",
+    "speculative-decoding",
+    "dflash",
+    "eagle3",
+    "quantization",
+    "benchmarking",
+    "zero-priors"
+  ]
+}

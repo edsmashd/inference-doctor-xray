@@ -1,0 +1,101 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/edsmashd/inference-doctor-xray/schemas/model_xray.schema.json",
+  "title": "ModelXray",
+  "description": "Phase 1 measured GGUF/weight topology, quantization footprint, and structural probes.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "timestamp_utc",
+    "model_path",
+    "gguf_version",
+    "architecture",
+    "topology",
+    "footprint",
+    "quant_breakdown"
+  ],
+  "properties": {
+    "schema_version": { "type": "string", "const": "1.0" },
+    "timestamp_utc": { "type": "string" },
+    "model_path": { "type": "string" },
+    "model_sha256_prefix": { "type": "string" },
+    "gguf_version": { "type": "integer", "minimum": 1 },
+    "architecture": { "type": "string" },
+    "topology": {
+      "type": "object",
+      "required": ["block_count", "embedding_length", "vocab_size", "tensor_count"],
+      "properties": {
+        "block_count": { "type": "integer", "minimum": 1 },
+        "embedding_length": { "type": "integer", "minimum": 1 },
+        "feed_forward_length": { "type": "integer", "minimum": 0 },
+        "attention_head_count": { "type": "integer", "minimum": 0 },
+        "attention_head_count_kv": { "type": "integer", "minimum": 0 },
+        "vocab_size": { "type": "integer", "minimum": 0 },
+        "context_length": { "type": "integer", "minimum": 0 },
+        "sliding_window": { "type": "integer", "minimum": 0 },
+        "swa_layer_count": { "type": "integer", "minimum": 0 },
+        "global_layer_count": { "type": "integer", "minimum": 0 },
+        "logit_softcap": { "type": "number", "minimum": 0 },
+        "rope_freq_base": { "type": "number", "minimum": 0 },
+        "tie_word_embeddings": { "type": "boolean" },
+        "is_moe": { "type": "boolean" },
+        "expert_count": { "type": "integer", "minimum": 0 },
+        "expert_used_count": { "type": "integer", "minimum": 0 },
+        "tensor_count": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "footprint": {
+      "type": "object",
+      "required": ["total_params", "total_bytes", "effective_bpw", "active_bytes_per_token_est"],
+      "properties": {
+        "total_params": { "type": "integer", "minimum": 1 },
+        "total_bytes": { "type": "integer", "minimum": 1 },
+        "total_gib": { "type": "number", "exclusiveMinimum": 0 },
+        "effective_bpw": { "type": "number", "exclusiveMinimum": 0 },
+        "active_bytes_per_token_est": { "type": "integer", "minimum": 1 },
+        "active_gib_per_token_est": { "type": "number", "exclusiveMinimum": 0 },
+        "token_embd_bytes": { "type": "integer", "minimum": 0 },
+        "token_embd_type": { "type": "string" },
+        "output_head_bytes": { "type": "integer", "minimum": 0 },
+        "output_head_type": { "type": "string" }
+      }
+    },
+    "quant_breakdown": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": ["tensors", "params", "bytes", "pct_bytes"],
+        "properties": {
+          "tensors": { "type": "integer", "minimum": 0 },
+          "params": { "type": "integer", "minimum": 0 },
+          "bytes": { "type": "integer", "minimum": 0 },
+          "pct_bytes": { "type": "number", "minimum": 0, "maximum": 100 }
+        }
+      }
+    },
+    "structural_probes": {
+      "type": "object",
+      "properties": {
+        "uniform_quant": { "type": "boolean" },
+        "mixed_quant_warning": { "type": "string" },
+        "min_stable_rank_ratio": { "type": "number", "minimum": 0, "maximum": 1 },
+        "batch_union_sparsity_pct": { "type": "number", "minimum": 0, "maximum": 100 },
+        "dead_neuron_pct": { "type": "number", "minimum": 0, "maximum": 100 },
+        "shortlist_oov_pct": { "type": "number", "minimum": 0, "maximum": 100 },
+        "tap_rms_ratio": { "type": "number", "minimum": 0 },
+        "sensitive_layers": {
+          "type": "array",
+          "items": { "type": "integer", "minimum": 0 }
+        }
+      }
+    },
+    "roofline_handoff": {
+      "type": "object",
+      "properties": {
+        "dram_min_step_ms": { "type": "number", "minimum": 0 },
+        "dram_ceiling_tps_b1": { "type": "number", "minimum": 0 },
+        "silicon_truth_ref": { "type": "string" }
+      }
+    }
+  }
+}

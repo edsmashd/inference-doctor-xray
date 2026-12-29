@@ -1,0 +1,69 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/edsmashd/inference-doctor-xray/schemas/cert_summary.schema.json",
+  "title": "CertSummary",
+  "description": "Graduation certification dossier required by promote_atomic.py before live promotion.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "timestamp_utc",
+    "candidate_id",
+    "CERTIFIED",
+    "gates",
+    "metrics",
+    "artifacts"
+  ],
+  "properties": {
+    "schema_version": { "type": "string", "const": "1.0" },
+    "timestamp_utc": { "type": "string" },
+    "candidate_id": { "type": "string", "minLength": 1 },
+    "CERTIFIED": { "type": "boolean" },
+    "gates": {
+      "type": "object",
+      "required": ["E0_elf_zero_spills", "D0_zero_kld", "Q1_coding", "Q2_math", "Q3_tool_calling", "Q4_long_context", "P0_sustained_decode"],
+      "properties": {
+        "E0_elf_zero_spills": { "type": "boolean" },
+        "D0_zero_kld": { "type": "boolean" },
+        "Q1_coding": { "type": "boolean" },
+        "Q2_math": { "type": "boolean" },
+        "Q3_tool_calling": { "type": "boolean" },
+        "Q4_long_context": { "type": "boolean" },
+        "P0_sustained_decode": { "type": "boolean" }
+      }
+    },
+    "metrics": {
+      "type": "object",
+      "required": ["kld_max", "elf_vgpr_spills", "normal_geomean_tps", "runs_confirmed"],
+      "properties": {
+        "kld_max": { "type": "number", "minimum": 0 },
+        "elf_vgpr_spills": { "type": "integer", "minimum": 0 },
+        "normal_code_tps": { "type": "number", "minimum": 0 },
+        "normal_prose_tps": { "type": "number", "minimum": 0 },
+        "normal_reasoning_tps": { "type": "number", "minimum": 0 },
+        "normal_geomean_tps": { "type": "number", "minimum": 0 },
+        "tool_call_tps": { "type": "number", "minimum": 0 },
+        "prefill_4k_tps": { "type": "number", "minimum": 0 },
+        "runs_confirmed": { "type": "integer", "minimum": 2 },
+        "humaneval_pct": { "type": "number", "minimum": 0, "maximum": 100 },
+        "gsm8k_pct": { "type": "number", "minimum": 0, "maximum": 100 },
+        "bfcl_pct": { "type": "number", "minimum": 0, "maximum": 100 },
+        "bfcl_leak_count": { "type": "integer", "minimum": 0 },
+        "ruler_pct": { "type": "number", "minimum": 0, "maximum": 100 }
+      }
+    },
+    "artifacts": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["name", "src_path", "dest_name", "sha256"],
+        "properties": {
+          "name": { "type": "string" },
+          "src_path": { "type": "string" },
+          "dest_name": { "type": "string" },
+          "sha256": { "type": "string", "pattern": "^[0-9a-fA-F]{64}$" }
+        }
+      }
+    }
+  }
+}

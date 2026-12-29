@@ -1,0 +1,92 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/edsmashd/inference-doctor-xray/schemas/silicon_truth.schema.json",
+  "title": "SiliconTruth",
+  "description": "Phase 0 measured bare-metal silicon telemetry for Zero-Priors Inference Hill-Climbing.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "timestamp_utc",
+    "device",
+    "memory",
+    "compute",
+    "rooflines",
+    "runtime"
+  ],
+  "properties": {
+    "schema_version": { "type": "string", "const": "1.0" },
+    "timestamp_utc": { "type": "string" },
+    "device": {
+      "type": "object",
+      "required": ["name", "vendor", "arch", "vram_gib", "os", "driver"],
+      "properties": {
+        "name": { "type": "string" },
+        "vendor": { "type": "string", "enum": ["amd", "nvidia", "apple", "intel", "other"] },
+        "arch": { "type": "string" },
+        "vram_gib": { "type": "number", "exclusiveMinimum": 0 },
+        "os": { "type": "string" },
+        "driver": { "type": "string" },
+        "sdk": { "type": "string" },
+        "bus_topology": { "type": "string" }
+      }
+    },
+    "memory": {
+      "type": "object",
+      "required": ["dram_spec_gbs", "dram_sust_gbs", "dram_efficiency_pct", "mall_cliff_mib"],
+      "properties": {
+        "dram_spec_gbs": { "type": "number", "exclusiveMinimum": 0 },
+        "dram_sust_gbs": { "type": "number", "exclusiveMinimum": 0 },
+        "dram_efficiency_pct": { "type": "number", "minimum": 0, "maximum": 100 },
+        "mall_cliff_mib": { "type": "number", "minimum": 0 },
+        "mall_peak_gbs": { "type": "number", "minimum": 0 },
+        "d2d_gbs": { "type": "number", "minimum": 0 },
+        "d2h_gbs": { "type": "number", "minimum": 0 },
+        "h2d_gbs": { "type": "number", "minimum": 0 },
+        "kv_streaming_ceiling_pct": { "type": "number", "minimum": 0, "maximum": 100 }
+      }
+    },
+    "compute": {
+      "type": "object",
+      "required": ["primary_opcode", "sustained_tops"],
+      "properties": {
+        "primary_opcode": { "type": "string" },
+        "peak_spec_tops": { "type": "number", "minimum": 0 },
+        "sustained_tops": { "type": "number", "exclusiveMinimum": 0 },
+        "secondary_opcodes": {
+          "type": "object",
+          "additionalProperties": { "type": "number", "minimum": 0 }
+        },
+        "sustained_clock_mhz": { "type": "number", "minimum": 0 },
+        "tdp_watts": { "type": "number", "minimum": 0 }
+      }
+    },
+    "rooflines": {
+      "type": "object",
+      "required": ["formula_divisor", "verify_ridge_by_bpw"],
+      "properties": {
+        "formula_divisor": { "type": "integer", "const": 16 },
+        "verify_ridge_by_bpw": {
+          "type": "object",
+          "description": "Exact B_ridge = b * P_sust / (16 * BW_sust) keyed by bits-per-weight (e.g. '4.0', '4.5', '8.0', '16.0').",
+          "additionalProperties": { "type": "number", "exclusiveMinimum": 0 }
+        },
+        "prefill_cliff_note": { "type": "string" }
+      }
+    },
+    "runtime": {
+      "type": "object",
+      "required": ["graph_capture_safe", "launch_overhead_us"],
+      "properties": {
+        "graph_capture_safe": { "type": "boolean" },
+        "graph_capture_notes": { "type": "string" },
+        "launch_overhead_us": { "type": "number", "minimum": 0 },
+        "dispatches_per_token_est": { "type": "integer", "minimum": 0 },
+        "pinned_ram_available_gib": { "type": "number", "minimum": 0 }
+      }
+    },
+    "probes_run": {
+      "type": "array",
+      "items": { "type": "string" }
+    }
+  }
+}
