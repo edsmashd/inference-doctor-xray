@@ -517,10 +517,11 @@ class TestAbaGuardPublish(unittest.TestCase):
         self.assertFalse(res_nopf["should_stop"])
         self.assertEqual(res_nopf["final_squeeze_status"], "lagging_regime_untested")
 
-        # 5. Adding >= 1 prefill kill-test -> empirical escape PASSES!
+        # 5. Adding >= 1 prefill kill-test + real failed_killtest_wave_ids -> empirical escape PASSES!
         ok_esc = dict(self_signed)
         ok_esc["blind_council_exhausted_receipt"] = dict(no_pf_kt["blind_council_exhausted_receipt"])
         ok_esc["blind_council_exhausted_receipt"]["failed_killtests_by_regime"] = {"decode": 4, "prefill": 1}
+        ok_esc["blind_council_exhausted_receipt"]["failed_killtest_wave_ids"] = ["kt1", "kt2", "kt3", "kt4", "kt5"]
         res_esc = hg.evaluate_saturation([base, keep_lag_pf, ok_esc], enforce_campaign_floor=False)
         self.assertTrue(res_esc["should_stop"])
         self.assertEqual(res_esc["final_squeeze_status"], "empirical_exhaustion_escape")
@@ -551,6 +552,155 @@ class TestAbaGuardPublish(unittest.TestCase):
         op_w4a4, tops_w4a4 = hg._select_compatible_tops(comp, precision_mode="int4_w4a4_lossy", model_bpw=4.5)
         self.assertEqual(op_w4a4, "iu4")
         self.assertAlmostEqual(tops_w4a4, 364.0, places=1)
+
+    def test_v140_dram_floor_priority_regime_quotas_and_antigaming(self) -> None:
+        # 1. OS process priority hygiene
+        self.assertFalse(gg.evaluate_process_priority("below_normal")["safe"])
+        self.assertFalse(gg.evaluate_process_priority("idle")["safe"])
+        self.assertTrue(gg.evaluate_process_priority("normal")["safe"])
+        self.assertTrue(gg.evaluate_process_priority("high")["safe"])
+        self.assertIsInstance(gg.probe_process_priority(), str)
+
+        # 2. verify_dram_floor_ms_by_b emitted for dense & MoE (MoE grows with B!)
+        r_dense = hg.evaluate_engine_route(
+            dram_sust_gbs=600.0, best_soaked_tops=300.0, active_weight_gb=15.0, active_params_b=27.8,
+            stock_decode_tps=33.0, stock_prefill_tps=800.0,
+        )
+        self.assertIn("1", r_dense["verify_dram_floor_ms_by_b"])
+        self.assertIn("64", r_dense["verify_dram_floor_ms_by_b"])
+        self.assertAlmostEqual(r_dense["verify_dram_floor_ms_by_b"]["1"], 25.0, places=1)
+        self.assertAlmostEqual(r_dense["verify_dram_floor_ms_by_b"]["64"], 25.0, places=1)
+
+        r_moe = hg.evaluate_engine_route(
+            dram_sust_gbs=600.0, best_soaked_tops=300.0, active_weight_gb=4.0, active_params_b=3.0,
+            stock_decode_tps=60.0, stock_prefill_tps=1500.0, is_moe=True, expert_count=128,
+            expert_used_count=8, moe_routed_weight_gb_b1=2.0,
+        )
+        self.assertGreater(r_moe["verify_dram_floor_ms_by_b"]["16"], r_moe["verify_dram_floor_ms_by_b"]["1"])
+
+        # 3. DRAM ms/step hard-stop (< 75% blocks stop even if CCS >= 85%!)
+        base = {"wave_id": "w00", "decision": "BASE", "bench_suite_id": "s1", "metrics": {}}
+        slow_step = {
+            "wave_id": "w01", "decision": "KEEP", "category": "kernel", "regime": "both",
+            "bench_suite_id": "s1", "custom_engine_built": True, "remaining_clear_paths": 0,
+            "metrics": {"ccs_decode_pct": 88.0, "ccs_prefill_pct": 88.0, "measured_step_ms": 20.0, "dram_step_floor_ms": 12.0},
+        }
+        res_bw_bad = hg.evaluate_saturation([base, slow_step], enforce_campaign_floor=False)
+        self.assertFalse(res_bw_bad["should_stop"])
+        self.assertTrue(res_bw_bad["decode_step_bw_underutilized"])
+        self.assertEqual(res_bw_bad["breaker_tripped"], "decode_step_bw_hard_floor")
+        self.assertEqual(res_bw_bad["lagging_regime"], "decode")
+
+        fast_step = dict(slow_step)
+        fast_step["metrics"] = {"ccs_decode_pct": 88.0, "ccs_prefill_pct": 88.0, "measured_step_ms": 13.5, "dram_step_floor_ms": 12.0}
+        res_bw_ok = hg.evaluate_saturation([base, fast_step], enforce_campaign_floor=False)
+        self.assertTrue(res_bw_ok["should_stop"])
+        self.assertFalse(res_bw_ok["decode_step_bw_underutilized"])
+
+        # 4. Option 3 regime-balanced wave quotas + infra exclusion + imbalance alert
+        imb_entries = [base] + [
+            {"wave_id": f"wp{i}", "decision": "KEEP", "category": "kernel", "regime": "prefill", "bench_suite_id": "s1",
+             "custom_engine_built": True, "metrics": {"ccs_decode_pct": 55.0, "ccs_prefill_pct": 78.0, "wave_active_gpu_hours": 0.3}}
+            for i in range(10)
+        ] + [
+            {"wave_id": f"wd{i}", "decision": "KEEP", "category": "speculation", "regime": "decode", "bench_suite_id": "s1",
+             "custom_engine_built": True, "metrics": {"ccs_decode_pct": 55.0, "ccs_prefill_pct": 78.0, "wave_active_gpu_hours": 0.3}}
+            for i in range(2)
+        ] + [
+            {"wave_id": "wi1", "decision": "KEEP", "category": "runtime", "regime": "infra", "bench_suite_id": "s1",
+             "metrics": {"wave_active_gpu_hours": 0.1}}
+        ]
+        res_imb = hg.evaluate_saturation(imb_entries, enforce_campaign_floor=True)
+        self.assertEqual(res_imb["qualifying_waves_completed"], 12)
+        self.assertEqual(res_imb["decode_waves_completed"], 2)
+        self.assertEqual(res_imb["prefill_waves_completed"], 10)
+        self.assertFalse(res_imb["campaign_floor_met"])
+
+        # 4 consecutive prefill waves at end while decode < 75% -> regime_imbalance_alert
+        pf_tunnel = [base] + [
+            {"wave_id": f"wt{i}", "decision": "KEEP", "category": "kernel", "regime": "prefill", "bench_suite_id": "s1",
+             "custom_engine_built": True, "metrics": {"ccs_decode_pct": 60.0, "ccs_prefill_pct": 78.0, "wave_active_gpu_hours": 0.3}}
+            for i in range(4)
+        ]
+        self.assertEqual(hg.evaluate_saturation(pf_tunnel)["regime_imbalance_alert"], "prefill_tunnel_vision_decode_lagging")
+
+        # Balanced 4 decode + 4 prefill + 4 both -> campaign_floor_met=True
+        bal = [base] + [
+            {"wave_id": f"d{i}", "decision": "KEEP", "category": "speculation", "regime": "decode", "bench_suite_id": "s1",
+             "custom_engine_built": True, "metrics": {"ccs_decode_pct": 70.0, "ccs_prefill_pct": 70.0, "wave_active_gpu_hours": 0.25}}
+            for i in range(4)
+        ] + [
+            {"wave_id": f"p{i}", "decision": "KEEP", "category": "kernel", "regime": "prefill", "bench_suite_id": "s1",
+             "custom_engine_built": True, "metrics": {"ccs_decode_pct": 70.0, "ccs_prefill_pct": 70.0, "wave_active_gpu_hours": 0.25}}
+            for i in range(4)
+        ] + [
+            {"wave_id": f"b{i}", "decision": "KEEP", "category": "engine", "regime": "both", "bench_suite_id": "s1",
+             "custom_engine_built": True, "metrics": {"ccs_decode_pct": 70.0, "ccs_prefill_pct": 70.0, "wave_active_gpu_hours": 0.25}}
+            for i in range(4)
+        ]
+        self.assertTrue(hg.evaluate_saturation(bal, enforce_campaign_floor=True)["campaign_floor_met"])
+
+        # Auto-waive decode quota when decode CCS >= 85%
+        waive_d = [base] + [
+            {"wave_id": f"pw{i}", "decision": "KEEP", "category": "kernel", "regime": "prefill", "bench_suite_id": "s1",
+             "custom_engine_built": True, "metrics": {"ccs_decode_pct": 88.0, "ccs_prefill_pct": 70.0, "wave_active_gpu_hours": 0.25}}
+            for i in range(12)
+        ]
+        rw = hg.evaluate_saturation(waive_d, enforce_campaign_floor=True)
+        self.assertEqual(rw["min_decode_waves_required"], 0)
+        self.assertTrue(rw["campaign_floor_met"])
+
+        # 5. validate_accounting blocks tool_invalid_json, tool_raw_leaks, below_normal, and chained kld_reference_wave
+        good_m = {"normal_code_tps": 100.0, "normal_prose_tps": 100.0, "normal_reasoning_tps": 100.0, "runs_confirmed": 2}
+        self.assertFalse(hg.validate_accounting({**good_m, "tool_invalid_json": 1}, lossless_required=False, kld=0.005, elf_vgpr_spills=0)[0])
+        self.assertFalse(hg.validate_accounting({**good_m, "tool_raw_leaks": 1}, lossless_required=False, kld=0.005, elf_vgpr_spills=0)[0])
+        self.assertFalse(hg.validate_accounting({**good_m, "process_priority": "below_normal"}, lossless_required=False, kld=0.005, elf_vgpr_spills=0)[0])
+        self.assertFalse(hg.validate_accounting({**good_m, "kld_reference_wave": "w38"}, lossless_required=False, kld=0.005, elf_vgpr_spills=0)[0])
+        self.assertTrue(hg.validate_accounting({**good_m, "process_priority": "high", "kld_reference_wave": "w00"}, lossless_required=False, kld=0.005, elf_vgpr_spills=0)[0])
+
+        # 6. phase10_winner_unwired & unverified empirical escape blocked
+        five = ["decode_kernel", "prefill_compute", "drafter_asset", "spec_geometry", "kv_serving"]
+        unwired = {
+            "wave_id": "w_fs", "decision": "KEEP", "category": "engine", "custom_engine_built": True,
+            "remaining_clear_paths": 0,
+            "blind_council_exhausted_receipt": {
+                "council_doc": "FS.md", "independent_auditor_ids": ["a1", "a2"], "audited_pillars": five,
+                "auditor_verdict": "EXHAUSTED", "estimated_remaining_alpha_decode_pct": 2.0,
+                "estimated_remaining_alpha_prefill_pct": 2.0, "audit_round": 2, "failed_killtests": 2,
+                "phase10_winner_unwired": True,
+            },
+        }
+        ok_u, st_u, _ = hg._validate_final_squeeze_receipt(unwired, logged_kill_waves=2)
+        self.assertFalse(ok_u)
+        self.assertEqual(st_u, "phase10_winner_unwired")
+        unwired["blind_council_exhausted_receipt"]["phase10_winner_killtest_or_exclusion"] = "Different arch excluded by user scope."
+        self.assertTrue(hg._validate_final_squeeze_receipt(unwired, logged_kill_waves=2)[0])
+
+        fake_esc = {
+            "wave_id": "w_fe", "decision": "KEEP", "category": "engine", "custom_engine_built": True,
+            "remaining_clear_paths": 0,
+            "blind_council_exhausted_receipt": {
+                "council_doc": "FE.md", "independent_auditor_ids": ["a1", "a2"], "audited_pillars": five,
+                "auditor_verdict": "CONTINUE", "estimated_remaining_alpha_decode_pct": 2.0,
+                "estimated_remaining_alpha_prefill_pct": 2.0, "audit_round": 6,
+                "consecutive_zero_gain_audit_rounds": 2, "failed_killtests": 5,
+            },
+        }
+        ok_f, st_f, _ = hg._validate_final_squeeze_receipt(fake_esc, logged_kill_waves=0)
+        self.assertFalse(ok_f)
+        self.assertEqual(st_f, "unverified_killtest_count")
+
+        # 7. Hash-chain tamper detection & wall-clock anti-inflation
+        with tempfile.TemporaryDirectory() as td:
+            wd = Path(td)
+            hg.record_wave(wd, {"wave_id": "w00", "decision": "BASE", "timestamp_utc": "2026-12-30T00:00:00Z", "metrics": {}})
+            hg.record_wave(wd, {"wave_id": "w01", "decision": "KEEP", "category": "kernel", "regime": "both",
+                                "timestamp_utc": "2026-12-30T00:05:00Z", "metrics": {"wave_active_gpu_hours": 3.5}})
+            rows = hg.load_ledger(wd)
+            self.assertTrue(hg.verify_ledger_chain(rows)[0])
+            self.assertTrue(hg.evaluate_saturation(rows, enforce_campaign_floor=True)["gpu_hours_tamper_suspected"])
+            rows[1]["metrics"]["wave_active_gpu_hours"] = 99.0
+            self.assertFalse(hg.verify_ledger_chain(rows)[0])
 
 
 if __name__ == "__main__":

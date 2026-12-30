@@ -49,10 +49,14 @@ Do NOT optimize timidly. Treat every campaign as an ambitious multi-turn enginee
 
 Before spending hours training a drafter from scratch or writing a custom C++/HIP/CUDA engine, run a 5-minute recon sweep:
 
-1. **Pre-Trained Speculative Drafters — Drafter Shootout Rule (Biggest Day-1 Shortcut):**
+1. **Pre-Trained Speculative Drafters — Drafter Shootout, Precision Decoupling & Anti-Excuse Rule (Biggest Day-1 Shortcut):**
    - Check Hugging Face & model cards for ALL official or community pre-trained **DFlash-2**, **EAGLE-3**, **Medusa**, or native **MTP** heads.
    - **Never default to a `LowVRAM` / `IQ2` / `Q3` drafter when `free_vram_gib >= 4.0`!** Run a 5-minute shootout measuring `E[C]` vs `draft_ms` and pick the highest net **`E[C] / step_ms`** drafter.
-   - **Verify-Saturated → Attack `E[C]` Rule:** Once target `verify_ms` reaches **`>= 80%` of the pure weight-read DRAM floor** while normal-domain `E[C] < 3.0`, STOP micro-tuning target verify GEMVs and pivot directly to drafter capacity/distillation, pruned draft LM head (`d2t`/`t2d`), or tree verification!
+   - **Decouple Drafter Precision from Target Precision (`0.0000` Target KLD):** Under exact rejection sampling, aggressive drafter quantization (`Q4`/`Q3`/pruning) is **100% lossless on output quality** — optimize drafter precision purely for `E[C] / step_ms`! Whenever `vocab >= 64K`, prefer **dynamic core + prompt-injected tail draft vocab shortlists** over static vocab pruning (`~4×` smaller draft `lm_head` with full prompt coverage).
+   - **Phase 1.0 #1 Drafter Anti-Excuse Rule (`v1.4.0`):** If the #1 Phase 1.0 drafter beats the wired drafter by `> 5%` on stock, you **cannot declare `EXHAUSTED`** while leaving it unwired without a documented kill-test or explicit scope exclusion (`phase10_winner_killtest_or_exclusion`).
+   - **Optional Calibrated Target/KV Re-Quantization Track:** Separate from lossless target execution, teams may explore imatrix target re-quantization (e.g., `IQ4_NL`) and mixed-layer KV compression (e.g., `FP8`/`Q4` Global KV + `FP16` SWA) gated by the exact same `KLD < 0.015` + `Q2` + `RULER 100%` rules.
+   - **Verify-Saturated → Attack `E[C]` Rule:** Once target `verify_ms` reaches **`>= 80%` of the pure weight-read DRAM floor** while normal-domain `E[C] < 3.0`, STOP micro-tuning target verify GEMVs and pivot directly to drafter capacity/distillation, dynamic draft LM head shortlists, or tree verification!
+   - **60s `D0-Parity` Convention Check:** Before optimizing any custom drafter loader, verify exact logits against reference (`max_abs_diff < 1e-3`, `top1 == 100%`) to catch silent `NORM` vs `NEOX` RoPE or embedding mismatches immediately!
 2. **Existing Fast Engine Backends & Upstream PRs:**
    - Inspect current `vLLM`, `SGLang`, `llama.cpp`, `ExLlamaV3`, and vendor forks (`ROCm`, `oneDNN`, `CUTLASS`, `FlashAttention`) for native support of your target architecture, quant format, and speculative drafter.
 3. **Hardware-Native Quant Formats:**

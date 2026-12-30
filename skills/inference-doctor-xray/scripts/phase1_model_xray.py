@@ -57,6 +57,43 @@ GGML_TYPES: Dict[int, Tuple[str, int, int]] = {
     39: ("MXFP4", 32, 17),
 }
 
+# Pure weight-bit payload bpw per GGML quant type (excludes block scales/dmins/headers/padding).
+# Used to measure repack_overhead_pct for lossless load-time warp-repack triggers (>= 8.0%).
+GGML_NOMINAL_PAYLOAD_BPW: Dict[str, float] = {
+    "Q2_K": 2.0,
+    "Q3_K": 3.0,
+    "Q4_0": 4.0,
+    "Q4_1": 4.0,
+    "Q4_K": 4.0,
+    "IQ4_NL": 4.0,
+    "IQ4_XS": 4.0,
+    "MXFP4": 4.0,
+    "Q5_0": 5.0,
+    "Q5_1": 5.0,
+    "Q5_K": 5.0,
+    "Q6_K": 6.0,
+    "Q8_0": 8.0,
+    "Q8_1": 8.0,
+    "Q8_K": 8.0,
+    "IQ2_XXS": 2.0,
+    "IQ2_XS": 2.0,
+    "IQ2_S": 2.0,
+    "IQ3_XXS": 3.0,
+    "IQ3_S": 3.0,
+    "IQ1_S": 1.0,
+    "IQ1_M": 1.0,
+    "F16": 16.0,
+    "BF16": 16.0,
+    "F32": 32.0,
+    "F64": 64.0,
+    "I8": 8.0,
+    "I16": 16.0,
+    "I32": 32.0,
+    "I64": 64.0,
+}
+
+VERIFY_FLOOR_BATCH_SIZES = (1, 2, 4, 8, 16, 32, 48, 64)
+
 # GGUF metadata value type IDs
 GGUF_TYPE_SCALAR = {
     0: "<B",  # UINT8
@@ -288,17 +325,45 @@ def analyze_gguf(
     tie_embd = output_head_bytes == 0
     token_embd_params = sum(int(t["params"]) for t in tensors if str(t["name"]) == "token_embd.weight")
     output_head_params = sum(int(t["params"]) for t in tensors if str(t["name"]) == "output.weight")
+    routed_expert_bytes_b1 = 0
+    payload_active_bytes_b1 = 0.0
     if expert_count > 0 and expert_used > 0:
         routed_bytes = sum(int(t["bytes"]) for t in tensors if _is_routed_expert_tensor(str(t["name"])))
         routed_params = sum(int(t["params"]) for t in tensors if _is_routed_expert_tensor(str(t["name"])))
         non_expert_bytes = total_bytes - routed_bytes - (0 if tie_embd else token_embd_bytes)
         non_expert_params_prefill = total_params - routed_params - token_embd_params - output_head_params
         ratio = expert_used / expert_count
-        active_bytes = int(non_expert_bytes + routed_bytes * ratio)
+        routed_expert_bytes_b1 = int(routed_bytes * ratio)
+        active_bytes = int(non_expert_bytes + routed_expert_bytes_b1)
         active_params_prefill = int(non_expert_params_prefill + routed_params * ratio)
+        for t in tensors:
+            nm = str(t["name"])
+            if nm == "token_embd.weight" and not tie_embd:
+                continue
+            tn = str(t["type_name"])
+            p = int(t["params"])
+            b = int(t["bytes"])
+            nom_bpw = GGML_NOMINAL_PAYLOAD_BPW.get(tn, (b * 8.0 / p) if p > 0 else 16.0)
+            p_bytes = (p * nom_bpw) / 8.0
+            payload_active_bytes_b1 += p_bytes * (ratio if _is_routed_expert_tensor(nm) else 1.0)
     else:
         active_bytes = total_bytes - (0 if tie_embd else token_embd_bytes)
         active_params_prefill = total_params - token_embd_params - output_head_params
+        for t in tensors:
+            nm = str(t["name"])
+            if nm == "token_embd.weight" and not tie_embd:
+                continue
+            tn = str(t["type_name"])
+            p = int(t["params"])
+            b = int(t["bytes"])
+            nom_bpw = GGML_NOMINAL_PAYLOAD_BPW.get(tn, (b * 8.0 / p) if p > 0 else 16.0)
+            payload_active_bytes_b1 += (p * nom_bpw) / 8.0
+
+    payload_active_bytes_b1_int = max(1, int(round(payload_active_bytes_b1)))
+    repack_overhead_pct = round(
+        max(0.0, (active_bytes - payload_active_bytes_b1_int) / max(active_bytes, 1)) * 100.0, 2
+    )
+    repack_recommended = repack_overhead_pct >= 8.0
 
     effective_bpw = round((total_bytes * 8.0) / total_params, 3) if total_params else 0.0
 
@@ -323,14 +388,25 @@ def analyze_gguf(
         if bw_sust > 0:
             active_gb = active_bytes / 1e9
             min_step_ms = (active_gb / bw_sust) * 1000.0
+            verify_dram_floor_ms_by_b: Dict[str, float] = {}
+            for b_sz in VERIFY_FLOOR_BATCH_SIZES:
+                if expert_count > 0 and expert_used > 0 and routed_expert_bytes_b1 > 0 and b_sz > 1:
+                    uniq = expert_count * (1.0 - (1.0 - expert_used / expert_count) ** b_sz)
+                    exp_mult = max(1.0, uniq / expert_used)
+                    b_bytes = (active_bytes - routed_expert_bytes_b1) + routed_expert_bytes_b1 * exp_mult
+                else:
+                    b_bytes = float(active_bytes)
+                verify_dram_floor_ms_by_b[str(b_sz)] = round(((b_bytes / 1e9) / bw_sust) * 1000.0, 3)
             roofline_handoff = {
                 "dram_min_step_ms": round(min_step_ms, 3),
                 "dram_ceiling_tps_b1": round(1000.0 / min_step_ms, 2) if min_step_ms > 0 else 0.0,
+                "repack_overhead_pct": repack_overhead_pct,
+                "verify_dram_floor_ms_by_b": verify_dram_floor_ms_by_b,
                 "silicon_truth_ref": str(silicon_truth_path),
             }
 
     return {
-        "schema_version": "1.0",
+        "schema_version": "1.1",
         "timestamp_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "model_path": str(gguf_path),
         "model_sha256_prefix": parsed["sha256_prefix"],
@@ -368,6 +444,10 @@ def analyze_gguf(
             "effective_bpw": effective_bpw,
             "active_bytes_per_token_est": max(active_bytes, 1),
             "active_bytes_decode_b1": max(active_bytes, 1),
+            "payload_active_bytes_b1": payload_active_bytes_b1_int,
+            "repack_overhead_pct": repack_overhead_pct,
+            "repack_recommended": repack_recommended,
+            "routed_expert_bytes_b1": routed_expert_bytes_b1,
             "active_params_prefill": max(active_params_prefill, 1),
             "active_gib_per_token_est": round(active_bytes / (1024**3), 3),
             "token_embd_bytes": token_embd_bytes,
@@ -396,11 +476,26 @@ def render_model_dossier(xray: Dict[str, Any]) -> str:
     )
     roof_block = ""
     if rf:
+        floor_rows = ""
+        vmap = rf.get("verify_dram_floor_ms_by_b") or {}
+        if vmap:
+            floor_rows = (
+                "\n| Verify Batch `B` | Zero-Overhead DRAM Floor (`ms/step`) |\n|---:|---:|\n"
+                + "\n".join(f"| `{k}` | `{v:.3f} ms` |" for k, v in vmap.items())
+                + "\n"
+            )
+        repack_note = (
+            f"YES (`{fp.get('repack_overhead_pct', 0.0):.2f}%` >= 8.0% — consider lossless load-time warp repack!)"
+            if fp.get("repack_recommended")
+            else f"optional (`{fp.get('repack_overhead_pct', 0.0):.2f}%` < 8.0%)"
+        )
         roof_block = (
             f"\n## 4. Hand-in-Glove DRAM Lower Bound\n"
-            f"- **Active Weight Footprint / Token:** `{fp['active_gib_per_token_est']:.3f} GiB`\n"
-            f"- **Pure DRAM Minimum Step Time (B=1):** **`{rf['dram_min_step_ms']} ms`**\n"
-            f"- **Pure DRAM B=1 Ceiling (no speculation):** **`{rf['dram_ceiling_tps_b1']} tok/s`**\n"
+            f"- **Active Weight Footprint / Token (`B=1`):** `{fp['active_gib_per_token_est']:.3f} GiB` "
+            f"(payload `{fp.get('payload_active_bytes_b1', 0) / (1024**3):.3f} GiB`, repack overhead `{fp.get('repack_overhead_pct', 0.0):.2f}%` -> {repack_note})\n"
+            f"- **Pure DRAM Minimum Step Time (`B=1`):** **`{rf['dram_min_step_ms']} ms`**\n"
+            f"- **Pure DRAM `B=1` Ceiling (no speculation):** **`{rf['dram_ceiling_tps_b1']} tok/s`**\n"
+            f"{floor_rows}"
         )
 
     return f"""# MODEL_XRAY_DOSSIER — Phase 1 Byte-Exact Weight Forensics

@@ -18,12 +18,16 @@
     "decision"
   ],
   "properties": {
-    "schema_version": { "type": "string", "const": "1.0" },
+    "schema_version": { "type": "string", "enum": ["1.0", "1.1"] },
     "timestamp_utc": { "type": "string" },
     "wave_id": { "type": "string", "minLength": 1 },
     "category": {
       "type": "string",
       "enum": ["memory", "compute", "kernel", "speculation", "quantization", "cache", "runtime", "scheduling", "engine"]
+    },
+    "regime": {
+      "type": "string",
+      "enum": ["decode", "prefill", "both", "infra"]
     },
     "lever": { "type": "string", "minLength": 3 },
     "expected_hours": { "type": "number", "minimum": 0 },
@@ -63,7 +67,10 @@
         },
         "audit_round": { "type": "integer", "minimum": 1 },
         "consecutive_zero_gain_audit_rounds": { "type": "integer", "minimum": 0 },
-        "failed_killtests": { "type": "integer", "minimum": 0 }
+        "failed_killtests": { "type": "integer", "minimum": 0 },
+        "failed_killtest_wave_ids": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+        "phase10_winner_unwired": { "type": "boolean" },
+        "phase10_winner_killtest_or_exclusion": { "type": "string" }
       }
     },
     "metrics": {
@@ -74,7 +81,15 @@
         "normal_reasoning_tps": { "type": "number", "minimum": 0 },
         "normal_geomean_tps": { "type": "number", "minimum": 0 },
         "tool_call_tps": { "type": "number", "minimum": 0 },
+        "tool_invalid_json": { "type": "integer", "minimum": 0 },
+        "tool_raw_leaks": { "type": "integer", "minimum": 0 },
         "prefill_4k_tps": { "type": "number", "minimum": 0 },
+        "measured_step_ms": { "type": "number", "minimum": 0 },
+        "dram_step_floor_ms": { "type": "number", "minimum": 0 },
+        "dram_step_eff_pct": { "type": "number", "minimum": 0, "maximum": 200 },
+        "avg_mtp": { "type": "number", "minimum": 0 },
+        "kld_reference_wave": { "type": "string" },
+        "process_priority": { "type": "string" },
         "runs_confirmed": { "type": "integer", "minimum": 1 },
         "dram_pin_pct": { "type": "number", "minimum": 0, "maximum": 100 },
         "ccs_pct": { "type": "number", "minimum": 0, "maximum": 200 },

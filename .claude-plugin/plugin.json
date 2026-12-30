@@ -1,8 +1,8 @@
 {
   "name": "inference-doctor-xray",
   "displayName": "Inference Doctor w/X-Ray",
-  "version": "1.3.0",
-  "description": "Inference Doctor w/X-Ray v1.1.0 — Autonomous multi-wave, multi-hour LLM/VLM inference hill-climbing: Phase 0 Bare-Metal Silicon X-Ray, Phase 1 Model/Weight/Engine X-Ray, check-route Custom-First Pivot (min CCS < 65% -> immediate Phase 2A custom fused engine), mandatory campaign floors (>=12 waves / >=2.5 GPU hrs), Phase 2B Blinded Multi-Agent Planning & 5-15 Min Kill-Tests, Phase 3 Immutable Anti-Hallucination & Honest-Benchmarking Gates, and Phase 4 Single-Lever AB Loop to Empirical Saturation with Atomic Promotion.",
+  "version": "1.4.0",
+  "description": "Inference Doctor w/X-Ray v1.4.0 — Autonomous multi-wave, multi-hour LLM/VLM inference hill-climbing: Phase 0 Bare-Metal Silicon X-Ray + M5 barrier/WMMA NaN probe, Phase 1 Model/Weight/Engine X-Ray (repack overhead + B=1..64 DRAM floor), check-route Custom-First Pivot, DRAM ms/step hard-stop (<75% blocks stop), Option 3 regime-balanced wave quotas (>=4 decode + >=4 prefill out of >=12), OS priority hygiene, hash-chain & wall-clock anti-gaming guards, independent 5-pillar Final Squeeze (<5% decode & prefill alpha), dual T=0.0/T=1.0 cert, and atomic promotion.",
   "author": {
     "name": "Edward Ashdown (edsmashd)"
   },

@@ -24,7 +24,9 @@ Never take vendor boost-clock specs, sparse marketing TOPS, or OS launch-tax fol
 - Progressively strip a representative quantized GEMM: (1) full baseline -> (2) defer rank-1 `mn·sa` dot-product outside K-loop -> (3) remove in-loop FP32 accumulator flush -> (4) strip nibble unpack -> (5) LDS-only.
 - Attributes exact milliseconds & TOPS to each software stage before writing engine code.
 
-## M5 — OS / Driver / WDDM / PCIe / Graph & Sync Trap Probe (`120 s`)
+## M5 — OS / Driver / WDDM / PCIe / Graph, Compiler Barrier & Priority Probe (`120 s`)
 - Time a 450-kernel launch train: direct stream vs HIP/CUDA Graph (`us/launch`) + **multi-shape dynamic graph stress test** (catches Windows WDDM HIP Graph deadlocks immediately!).
+- **2-Second Compiler / Barrier Sanity Micro-Probe:** Run a small shared-memory/LDS + MMA/WMMA reduction checking for `0` NaNs and exact reference match (catches LLVM/ROCm/CUDA barrier codegen bugs such as missing `s_wait_dscnt 0` before `s_barrier_signal` in Minute 5 instead of Wave 9!).
+- **OS Process Priority & Host-Contention Hygiene:** Verify benchmark/server processes run at **`Normal` or `High` priority** (never inherited `BelowNormal`/`Idle`, which adds 7–15% WDDM/launch latency drag), enforce **same-GPU-index apples-to-apples comparisons**, and keep sibling GPUs idle during certification & `A/B/A` (`gpu_guard.py check-env` & `gpu_guard.py run --priority high`).
 - Time `StreamSynchronize` vs pinned host-memory `ZSYNC` (`p50`/`p95` `us`).
 - Time `H2D`, `D2H`, and `D2D` VRAM copies on a realistic `164 MB` KV snapshot (exposes `2.3 GB/s` PCIe/eGPU traps vs `381 GB/s` D2D VRAM!).

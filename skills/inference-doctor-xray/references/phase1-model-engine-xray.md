@@ -15,7 +15,9 @@ Never trust model-card names (`"30B"`, `"UD-Q4_K_XL"`), HF config folklore, or a
 - **Tap RMS & Lookahead Mutual-Information Probe:** Measure exact empirical activation RMS at every tap (`r_bar` vs post-norm `L51_norm` RMS!) and single-layer linear lookahead top-1 accuracy BEFORE changing drafter taps.
 - **Global KV FP8 Probe:** Measure $K$/$V$ kurtosis and dynamic per-token-head FP8 E4M3 cosine/L2 error before coding FlashAttention FP8 kernels.
 
-## 3. Per-Op GPU Profile (`T = 1, 16, 32, 64, 1024`) & Live Spec Telemetry
-- Always log **clean unprofiled wall `ms`** alongside `IE_PROFILE=2` per-op totals (explicitly subtracting profiler event overhead).
-- Compute effective `GB/s` and roofline `%` on every op class, including non-GEMM glue (unfused FP32 `gate_up`, `rmsnorm`, rank-1 `lora_b`).
-- Capture live `IE_SPEC_TIME=1` at `T=1.0` & deployment `T`: `draft_ms`, `verify_ms`, `sample_ms`, **actual mean drafted nodes/step vs budget `B`**, $\alpha$, and `mtp`.
+## 3. DRAM `bytes/step` Floor, `T_verify(B)` Curve & Per-Op CU-Utilization Sub-Profiler
+- **Load-Time Warp-Repack Audit (`repack_overhead_pct`):** `phase1_model_xray.py` compares on-disk active bytes vs pure nominal quantized payload bytes (`GGML_NOMINAL_PAYLOAD_BPW`). Whenever block headers/scales/padding waste **`>= 8.0%`** bandwidth on memory-bound decode, a lossless load-time warp-aligned repack is flagged as a free, universal speedup!
+- **Multi-Batch Zero-Overhead DRAM Floor (`verify_dram_floor_ms_by_b`):** Recorded automatically for `B ∈ {1, 2, 4, 8, 16, 32, 48, 64}` (accounting for MoE unique-expert union). Feeds directly into `check-stop`'s **DRAM `ms/step` hard-stop** (`floor_ms / measured_step_ms < 75%` blocks stop unless verified Final Squeeze clears decode!).
+- **Mandatory 60-Second `T_verify(B)` Silicon Cost Curve (right after `Phase 2A-2`):** Measure actual clean unprofiled verify `ms` at `B = 1, 2, 4, 8, 16, 32, 48, 64` to pick optimal chain/tree budgets from real silicon latency (often `B=32/48` costs only `+1–2 ms` over `B=16` below `B_ridge`!).
+- **Mandatory Per-Op CU-Utilization Decode Sub-Profiler (before prefill micro-tuning):** Log `(op, ms, grid_dim, % CUs active)` alongside clean unprofiled wall `ms` (`IE_PROFILE=2` adds event tax). **Any op using `< 50%` of GPU CUs and costing `> 3%` of step time is an automatic P0 fix** before spending consecutive waves micro-tuning prefill!
+- Capture live `IE_SPEC_TIME=1` at `T=1.0` & deployment `T`: `draft_ms`, `verify_ms`, `sample_ms`, **actual mean drafted nodes/step vs budget `B`**, $\alpha$, and `mtp` (plus multi-length fuzz `{1, 7, 9, 33, 1025, 4097}` and `same_branch > 0` / `diverge == 0` prefix-cache tests).

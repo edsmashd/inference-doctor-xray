@@ -52,6 +52,16 @@ CEILING_SANDBAG_FLOOR_RATIO = 0.85
 ABA_HARD_MIN_SAMPLES = 6
 ABA_HARD_MAX_REGRESSION_PCT = 3.0
 ALLOWED_DECISIONS = {"BASE", "KEEP", "KILL", "DEFER"}
+ALLOWED_REGIMES = {"decode", "prefill", "both", "infra"}
+DEFAULT_MIN_DECODE_WAVES = 4
+DEFAULT_MIN_PREFILL_WAVES = 4
+ALREADY_OPT_MIN_DECODE_WAVES = 2
+ALREADY_OPT_MIN_PREFILL_WAVES = 2
+MAX_CONSECUTIVE_SINGLE_REGIME_WAVES = 3
+DECODE_STEP_BW_HARD_FLOOR_PCT = 75.0
+DECODE_STEP_BW_SATURATED_PCT = 88.0
+DECODE_STEP_BW_REPACK_WARN_PCT = 8.0
+VERIFY_FLOOR_BATCH_SIZES = (1, 2, 4, 8, 16, 32, 48, 64)
 ALLOWED_CATEGORIES = {
     "memory",
     "compute",
@@ -89,6 +99,7 @@ def _validate_final_squeeze_receipt(
     entry: Dict[str, Any],
     *,
     lagging_regime: Optional[str] = None,
+    logged_kill_waves: int = 0,
 ) -> Tuple[bool, str, str]:
     """Validate an independent 5-pillar Final Squeeze adversarial audit receipt (v1.3.0).
 
@@ -175,6 +186,17 @@ def _validate_final_squeeze_receipt(
     if audit_round < 1:
         return False, "invalid_round", "blind_council_exhausted_receipt rejected: audit_round must be >= 1."
 
+    # v1.4.0: Refuse EXHAUSTED if a >5% Phase 1.0 drafter winner was left unwired with no kill-test/exclusion
+    if rcpt.get("phase10_winner_unwired") is True and not str(
+        rcpt.get("phase10_winner_killtest_or_exclusion", "") or ""
+    ).strip():
+        return (
+            False,
+            "phase10_winner_unwired",
+            "blind_council_exhausted_receipt rejected (v1.4.0): phase10_winner_unwired=true requires a "
+            "non-empty phase10_winner_killtest_or_exclusion documenting why the #1 Phase 1.0 drafter was skipped.",
+        )
+
     # Enforce lagging-regime kill-test proof so 4 decode kill-tests cannot sign off lagging prefill!
     if lagging_regime in ("prefill", "decode"):
         lag_kt = int(by_reg.get(lagging_regime, 0) or 0) if isinstance(by_reg, dict) else 0
@@ -188,11 +210,22 @@ def _validate_final_squeeze_receipt(
             )
 
     # Empirical anti-infinite-loop escape hatches (prevent fantasy auditors from looping forever)
+    # v1.4.0: Cross-check against real logged KILL waves or explicit failed_killtest_wave_ids!
+    raw_kt_ids = rcpt.get("failed_killtest_wave_ids")
+    has_kt_wave_refs = isinstance(raw_kt_ids, list) and any(str(x).strip() for x in raw_kt_ids)
     empirical_escape = (
         (zero_gain_rounds >= MAX_CONSECUTIVE_ZERO_GAIN_ROUNDS and failed_kt >= 2)
         or (audit_round >= MAX_FINAL_SQUEEZE_ROUNDS and failed_kt >= 2)
     )
     if empirical_escape:
+        if logged_kill_waves < 2 and not has_kt_wave_refs:
+            return (
+                False,
+                "unverified_killtest_count",
+                f"blind_council_exhausted_receipt rejected (v1.4.0): empirical escape claims "
+                f"failed_killtests={failed_kt}, but only {logged_kill_waves} KILL wave(s) are logged in ledger "
+                "and no failed_killtest_wave_ids were provided.",
+            )
         return (
             True,
             "empirical_exhaustion_escape",
@@ -371,6 +404,8 @@ def load_xray_physics(
         "active_params_b": active_params_prefill_b,
         "total_params_b": total_params / 1e9,
         "b1_dram_floor_ms": (active_weight_gb / dram_sust_gbs) * 1000.0,
+        "routed_expert_weight_gb_b1": float(fp.get("routed_expert_bytes_b1", 0) or 0) / 1e9,
+        "repack_overhead_pct": float(fp.get("repack_overhead_pct", 0.0) or 0.0),
         "is_moe": bool(topo.get("is_moe", False)),
         "expert_count": int(topo.get("expert_count", 0) or 0),
         "expert_used_count": int(topo.get("expert_used_count", 0) or 0),
@@ -491,8 +526,18 @@ def evaluate_engine_route(
             "hill-climb drafters, scheduling, and micro-kernels without a full engine rewrite."
         )
 
+    # v1.4.0: Zero-overhead physical DRAM step floor across B=1..64 (dense + MoE unique-expert union)
+    verify_dram_floor_ms_by_b: Dict[str, float] = {}
+    for b_sz in VERIFY_FLOOR_BATCH_SIZES:
+        b_w_gb = active_weight_gb + kv_read_gb_per_step
+        if is_moe and expert_count > 0 and expert_used_count > 0 and moe_routed_weight_gb_b1 > 0 and b_sz > 1:
+            uniq_b = expert_count * (1.0 - (1.0 - expert_used_count / expert_count) ** b_sz)
+            exp_mult_b = max(1.0, uniq_b / expert_used_count)
+            b_w_gb = (active_weight_gb - moe_routed_weight_gb_b1) + moe_routed_weight_gb_b1 * exp_mult_b + kv_read_gb_per_step
+        verify_dram_floor_ms_by_b[str(b_sz)] = round((b_w_gb / dram_sust_gbs) * 1000.0, 3)
+
     return {
-        "schema_version": "1.1",
+        "schema_version": "1.2",
         "route": route,
         "decode_regime": decode_regime,
         "is_moe": is_moe,
@@ -500,6 +545,8 @@ def evaluate_engine_route(
         "best_drafter_ec": round(best_drafter_ec, 3),
         "drafter_min_ms": round(drafter_min_ms, 3),
         "verify_floor_ms": round(t_verify_floor_s * 1000.0, 3),
+        "b1_dram_floor_ms": round(((active_weight_gb + kv_read_gb_per_step) / dram_sust_gbs) * 1000.0, 3),
+        "verify_dram_floor_ms_by_b": verify_dram_floor_ms_by_b,
         "c_practical_b1_tps": round(c_practical_b1, 2),
         "c_practical_spec_tps": round(c_practical_spec, 2) if c_practical_spec is not None else None,
         "c_practical_decode_tps": round(c_practical_decode, 2),
@@ -671,6 +718,20 @@ def check_wave_authorization(
     return len(errors) == 0, errors
 
 
+def _infer_wave_regime(entry: Dict[str, Any]) -> str:
+    """Return explicit wave regime or backward-compatibly infer from category/id/metrics."""
+    explicit = str(entry.get("regime", "") or "").strip().lower()
+    if explicit in ALLOWED_REGIMES:
+        return explicit
+    cat = str(entry.get("category", "") or "").strip().lower()
+    if cat == "speculation":
+        return "decode"
+    wid = str(entry.get("wave_id", "") or "").lower()
+    if "prefill" in wid and "decode" not in wid:
+        return "prefill"
+    return "both"
+
+
 def validate_accounting(
     metrics: Dict[str, Any],
     *,
@@ -790,7 +851,86 @@ def validate_accounting(
                 "AND stochastic (T=1.0, >= 2 cold repeats) normal geomean throughput!"
             )
 
+    # v1.4.0: Per-KEEP tool-call hygiene (Q2) & OS process priority hygiene (no BelowNormal/Idle drag)
+    if metrics.get("tool_invalid_json") is not None and int(metrics.get("tool_invalid_json", 0) or 0) > 0:
+        errors.append(
+            f"Gate Q2 (v1.4.0) failed: tool_invalid_json={metrics['tool_invalid_json']} (must be 0 on every KEEP wave!)."
+        )
+    if metrics.get("tool_raw_leaks") is not None and int(metrics.get("tool_raw_leaks", 0) or 0) > 0:
+        errors.append(
+            f"Gate Q2 (v1.4.0) failed: tool_raw_leaks={metrics['tool_raw_leaks']} (must be 0 on every KEEP wave!)."
+        )
+    proc_prio = str(metrics.get("process_priority", "") or "").strip().lower()
+    if proc_prio in {"below_normal", "idle"}:
+        errors.append(
+            f"Gate P0 (v1.4.0 priority hygiene) failed: process_priority='{proc_prio}' causes 7-15% latency drag. "
+            "Re-run at 'normal' or 'high' priority (use gpu_guard.py run --priority high)!"
+        )
+
+    # v1.4.0: Immutable Wave-0 golden oracle anti-drift guard (never chain KLD against prev wave!)
+    kld_ref = str(metrics.get("kld_reference_wave", "") or "").strip().lower()
+    if kld_ref and kld_ref not in {"w00", "w00_base", "base", "w4a8_base", "golden_oracle"}:
+        errors.append(
+            f"Gate Q1 (v1.4.0 anti-drift) failed: kld_reference_wave='{metrics['kld_reference_wave']}' — "
+            "KLD MUST be measured against immutable Wave-0 golden oracle (not chained against previous wave)!"
+        )
+
     return len(errors) == 0, errors
+
+
+def verify_ledger_chain(entries: List[Dict[str, Any]]) -> Tuple[bool, List[str]]:
+    """Verify hash-chain integrity across all hashed entries in waves_ledger.jsonl."""
+    errors: List[str] = []
+    prev_hash: Optional[str] = None
+    for idx, e in enumerate(entries):
+        if "entry_sha256" not in e:
+            continue
+        expected_prev = "GENESIS" if prev_hash is None else prev_hash
+        actual_prev = str(e.get("prev_entry_sha256", ""))
+        if actual_prev != expected_prev:
+            errors.append(
+                f"Entry #{idx} ('{e.get('wave_id')}'): prev_entry_sha256 mismatch "
+                f"(expected '{expected_prev}', got '{actual_prev}')."
+            )
+        body = {k: v for k, v in e.items() if k != "entry_sha256"}
+        recomputed = _entry_digest(body)
+        recorded = str(e.get("entry_sha256", ""))
+        if recomputed != recorded:
+            errors.append(
+                f"Entry #{idx} ('{e.get('wave_id')}'): entry_sha256 mismatch "
+                f"(expected '{recomputed}', got '{recorded}') — ledger tampered!"
+            )
+        prev_hash = recorded
+    return len(errors) == 0, errors
+
+
+def _parse_utc_ts(val: Any) -> Optional[dt.datetime]:
+    s = str(val or "").strip()
+    if not s:
+        return None
+    try:
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        parsed = dt.datetime.fromisoformat(s)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=dt.timezone.utc)
+        return parsed
+    except ValueError:
+        return None
+
+
+def _infer_wave_regime(entry: Dict[str, Any]) -> str:
+    """Return explicit wave regime or backward-compatibly infer from category/id/metrics."""
+    explicit = str(entry.get("regime", "") or "").strip().lower()
+    if explicit in ALLOWED_REGIMES:
+        return explicit
+    cat = str(entry.get("category", "") or "").strip().lower()
+    if cat == "speculation":
+        return "decode"
+    wid = str(entry.get("wave_id", "") or "").lower()
+    if "prefill" in wid and "decode" not in wid:
+        return "prefill"
+    return "both"
 
 
 def evaluate_saturation(
@@ -829,6 +969,24 @@ def evaluate_saturation(
             base_suite_id = sid
             break
 
+    # v1.4.0 Option 3: Qualifying waves exclude 'infra' and non-canonical bench_suite_id smoke probes
+    qualifying_entries: List[Dict[str, Any]] = []
+    qualifying_regimes: List[str] = []
+    for e in non_base_entries:
+        reg = _infer_wave_regime(e)
+        if reg == "infra":
+            continue
+        if base_suite_id:
+            entry_sid = str(e.get("bench_suite_id", "") or "").strip()
+            if entry_sid and entry_sid != base_suite_id:
+                continue
+        qualifying_entries.append(e)
+        qualifying_regimes.append(reg)
+
+    qualifying_waves_completed = len(qualifying_entries)
+    decode_waves_completed = sum(1 for r in qualifying_regimes if r in {"decode", "both"})
+    prefill_waves_completed = sum(1 for r in qualifying_regimes if r in {"prefill", "both"})
+
     # Trust `already_opt` ONLY from route_decision (measured >= 75%) or explicit caller kwarg
     route_min_ccs = float(route_decision["min_ccs_pct"]) if (route_decision and route_decision.get("min_ccs_pct") is not None) else None
     already_opt = bool(baseline_already_optimized) or (
@@ -836,10 +994,23 @@ def evaluate_saturation(
     )
 
     total_active_gpu_hours = 0.0
+    parsed_timestamps: List[dt.datetime] = []
+    for e in valid_entries:
+        ts_dt = _parse_utc_ts(e.get("timestamp_utc"))
+        if ts_dt is not None:
+            parsed_timestamps.append(ts_dt)
     for e in non_base_entries:
         hrs = float(e.get("metrics", {}).get("wave_active_gpu_hours", 0.0) or 0.0)
         if math.isfinite(hrs) and hrs > 0.0:
             total_active_gpu_hours += hrs
+
+    # v1.4.0: Wall-clock vs claimed active GPU hours anti-inflation guard
+    gpu_hours_tamper_suspected = False
+    wall_elapsed_hours: Optional[float] = None
+    if len(parsed_timestamps) >= 2:
+        wall_elapsed_hours = max(0.0, (max(parsed_timestamps) - min(parsed_timestamps)).total_seconds() / 3600.0)
+        if total_active_gpu_hours > (wall_elapsed_hours * 1.15 + 0.50):
+            gpu_hours_tamper_suspected = True
 
     # Compute Pareto-consistent single-config snapshot from KEEP entries ONLY
     # (locked to canonical `base_suite_id` when BASE declared one)
@@ -851,6 +1022,7 @@ def evaluate_saturation(
     best_keep_dram_pin = 0.0
     best_keep_speedup_x: Optional[float] = None
     latest_dynamic_target_x: Optional[float] = None
+    best_dram_step_eff_pct: Optional[float] = None
 
     for e in keep_entries:
         m = e.get("metrics", {})
@@ -865,6 +1037,26 @@ def evaluate_saturation(
             entry_sid = str(e.get("bench_suite_id", "") or "").strip()
             if entry_sid != base_suite_id:
                 continue
+
+        # v1.4.0: Track best canonical measured DRAM step efficiency (floor_ms / measured_step_ms)
+        meas_ms = m.get("measured_step_ms")
+        floor_ms = m.get("dram_step_floor_ms")
+        if meas_ms is not None and math.isfinite(float(meas_ms)) and float(meas_ms) > 0.0:
+            if floor_ms is None and route_decision:
+                b_key = str(m.get("verify_batch_size") or route_decision.get("verify_batch_size") or "")
+                vmap = route_decision.get("verify_dram_floor_ms_by_b") or {}
+                if b_key and b_key in vmap:
+                    floor_ms = vmap[b_key]
+                elif route_decision.get("verify_floor_ms") is not None:
+                    floor_ms = route_decision.get("verify_floor_ms")
+            if floor_ms is not None and math.isfinite(float(floor_ms)) and float(floor_ms) > 0.0:
+                eff_step = round((float(floor_ms) / float(meas_ms)) * 100.0, 2)
+                if best_dram_step_eff_pct is None or eff_step > best_dram_step_eff_pct:
+                    best_dram_step_eff_pct = eff_step
+        elif m.get("dram_step_eff_pct") is not None and math.isfinite(float(m["dram_step_eff_pct"])):
+            eff_step = round(float(m["dram_step_eff_pct"]), 2)
+            if best_dram_step_eff_pct is None or eff_step > best_dram_step_eff_pct:
+                best_dram_step_eff_pct = eff_step
 
         dec_ccs = float(m["ccs_decode_pct"]) if m.get("ccs_decode_pct") is not None else None
         pref_ccs = float(m["ccs_prefill_pct"]) if m.get("ccs_prefill_pct") is not None else None
@@ -901,6 +1093,11 @@ def evaluate_saturation(
             if math.isfinite(dt_x) and dt_x >= (1.0 if already_opt else min_speedup_x):
                 latest_dynamic_target_x = dt_x
 
+    # v1.4.0: DRAM step-ms efficiency hard-stop check
+    decode_step_bw_underutilized = (
+        best_dram_step_eff_pct is not None and best_dram_step_eff_pct < DECODE_STEP_BW_HARD_FLOOR_PCT
+    )
+
     # Detect lagging regime so a maxed-out regime (>=85%) cannot sign off an under-optimized one (<80%)
     lagging_regime: Optional[str] = None
     if (
@@ -915,6 +1112,22 @@ def evaluate_saturation(
         and (best_keep_ccs_prefill is None or best_keep_ccs_prefill >= 85.0)
     ):
         lagging_regime = "decode"
+    elif decode_step_bw_underutilized:
+        lagging_regime = "decode"
+
+    # v1.4.0 Option 3: Detect consecutive single-regime tunnel vision while opposite regime lags
+    regime_imbalance_alert: Optional[str] = None
+    if len(qualifying_regimes) > MAX_CONSECUTIVE_SINGLE_REGIME_WAVES:
+        tail_regs = qualifying_regimes[-(MAX_CONSECUTIVE_SINGLE_REGIME_WAVES + 1) :]
+        if all(r == "prefill" for r in tail_regs) and (
+            (best_keep_ccs_decode is not None and best_keep_ccs_decode < CCS_DIMINISHING_FLOOR_PCT)
+            or decode_step_bw_underutilized
+        ):
+            regime_imbalance_alert = "prefill_tunnel_vision_decode_lagging"
+        elif all(r == "decode" for r in tail_regs) and (
+            best_keep_ccs_prefill is not None and best_keep_ccs_prefill < CCS_DIMINISHING_FLOOR_PCT
+        ):
+            regime_imbalance_alert = "decode_tunnel_vision_prefill_lagging"
 
     # Auditable anti-deadlock escape hatches
     veto_ok = any(
@@ -923,12 +1136,15 @@ def evaluate_saturation(
         and float(e["custom_pivot_veto"].get("amdahl_upside_x", 9.9)) < 1.25
         for e in non_base_entries
     )
+    logged_kill_waves = sum(1 for e in non_base_entries if e.get("decision") == "KILL")
     final_squeeze_passed = False
     final_squeeze_status = "not_submitted"
     final_squeeze_reason = ""
     for e in reversed(non_base_entries[-3:]):
         if "blind_council_exhausted_receipt" in e:
-            ok_fs, st_fs, rsn_fs = _validate_final_squeeze_receipt(e, lagging_regime=lagging_regime)
+            ok_fs, st_fs, rsn_fs = _validate_final_squeeze_receipt(
+                e, lagging_regime=lagging_regime, logged_kill_waves=logged_kill_waves
+            )
             final_squeeze_passed = ok_fs
             final_squeeze_status = st_fs
             final_squeeze_reason = rsn_fs
@@ -966,8 +1182,22 @@ def evaluate_saturation(
 
     eff_min_waves = ALREADY_OPT_MIN_WAVES if already_opt else min_waves
     eff_min_gpu_hrs = ALREADY_OPT_MIN_ACTIVE_GPU_HOURS if already_opt else min_gpu_hours
+    req_decode_waves = (
+        0
+        if (best_keep_ccs_decode is not None and best_keep_ccs_decode >= CCS_SATURATED_PCT)
+        else (ALREADY_OPT_MIN_DECODE_WAVES if already_opt else DEFAULT_MIN_DECODE_WAVES)
+    )
+    req_prefill_waves = (
+        0
+        if (best_keep_ccs_prefill is not None and best_keep_ccs_prefill >= CCS_SATURATED_PCT)
+        else (ALREADY_OPT_MIN_PREFILL_WAVES if already_opt else DEFAULT_MIN_PREFILL_WAVES)
+    )
     campaign_floor_met = (not enforce_campaign_floor) or (
-        waves_completed >= eff_min_waves and total_active_gpu_hours >= eff_min_gpu_hrs
+        not gpu_hours_tamper_suspected
+        and qualifying_waves_completed >= eff_min_waves
+        and total_active_gpu_hours >= eff_min_gpu_hrs
+        and decode_waves_completed >= req_decode_waves
+        and prefill_waves_completed >= req_prefill_waves
     )
 
     # Hard custom-engine pivot lock (unless auditable ROI veto exists!)
@@ -992,7 +1222,18 @@ def evaluate_saturation(
     )
 
     # Priority 1: True single-config dual-regime >= 85% saturation bypass (never forces busywork!)
-    if ccs_saturated and remaining_clear_paths == 0 and (already_opt or target_3x_met or best_keep_speedup_x is None):
+    # v1.4.0: Also gated by DRAM step-ms efficiency floor (>= 75%) unless verified Final Squeeze or veto cleared.
+    if decode_step_bw_underutilized and not (final_squeeze_passed or veto_ok):
+        should_stop = False
+        pivot_required = True
+        breaker_tripped = "decode_step_bw_hard_floor"
+        reasons.append(
+            f"HARD BLOCK (decode_step_bw_hard_floor): measured DRAM step efficiency="
+            f"{best_dram_step_eff_pct:.1f}% < {DECODE_STEP_BW_HARD_FLOOR_PCT:.0f}% — "
+            "run per-op CU-utilization decode sub-profiler (flag ops < 50% CUs & > 3% step time), "
+            "check lossless warp-repack overhead, and verify OS process priority='high'/'normal'!"
+        )
+    elif ccs_saturated and remaining_clear_paths == 0 and (already_opt or target_3x_met or best_keep_speedup_x is None):
         should_stop = True
         reasons.append(
             f"True silicon saturation reached on single KEEP config: min CCS={best_keep_pair_min_ccs:.1f}% >= "
@@ -1034,13 +1275,20 @@ def evaluate_saturation(
             ):
                 b3_ready = True
 
-        # Priority 3: Mandatory Campaign Floor Lock
+        # Priority 3: Mandatory Campaign Floor Lock (with Option 3 per-regime quotas!)
         if not campaign_floor_met:
             should_stop = False
+            if gpu_hours_tamper_suspected and wall_elapsed_hours is not None:
+                reasons.append(
+                    f"GPU hours inflation detected: claimed active_gpu_hours={total_active_gpu_hours:.2f}h "
+                    f"exceeds ledger wall-clock span ({wall_elapsed_hours:.2f}h * 1.15 + 0.50h)!"
+                )
             reasons.append(
-                f"Campaign floor NOT yet met: waves={waves_completed}/{eff_min_waves}, "
+                f"Campaign floor NOT yet met: qualifying_waves={qualifying_waves_completed}/{eff_min_waves}, "
+                f"decode_waves={decode_waves_completed}/{req_decode_waves}, "
+                f"prefill_waves={prefill_waves_completed}/{req_prefill_waves}, "
                 f"active_gpu_hours={total_active_gpu_hours:.2f}/{eff_min_gpu_hrs:.2f}h — "
-                "continue multi-wave hill-climbing (unless single KEEP config hits >= 85% dual-regime CCS)!"
+                "continue balanced multi-wave hill-climbing (unless single KEEP config hits >= 85% dual-regime CCS)!"
             )
             if b1_ready or b2_ready or b3_ready:
                 pivot_required = True
@@ -1121,6 +1369,8 @@ def evaluate_saturation(
         "should_stop": should_stop,
         "base_suite_id": base_suite_id,
         "max_dram_pin_pct": best_keep_dram_pin,
+        "best_dram_step_eff_pct": best_dram_step_eff_pct,
+        "decode_step_bw_underutilized": decode_step_bw_underutilized,
         "best_avg_speedup_vs_base_x": round(best_keep_speedup_x, 3) if best_keep_speedup_x is not None else None,
         "best_ccs_pct": round(best_keep_ccs_display, 2) if best_keep_ccs_display is not None else None,
         "best_ccs_decode_pct": round(best_keep_ccs_decode, 2) if best_keep_ccs_decode is not None else None,
@@ -1132,9 +1382,18 @@ def evaluate_saturation(
         "final_squeeze_passed": final_squeeze_passed,
         "final_squeeze_status": final_squeeze_status,
         "lagging_regime": lagging_regime,
+        "regime_imbalance_alert": regime_imbalance_alert,
         "waves_completed": waves_completed,
+        "qualifying_waves_completed": qualifying_waves_completed,
+        "decode_waves_completed": decode_waves_completed,
+        "prefill_waves_completed": prefill_waves_completed,
+        "min_decode_waves_required": req_decode_waves if enforce_campaign_floor else 0,
+        "min_prefill_waves_required": req_prefill_waves if enforce_campaign_floor else 0,
         "min_waves_required": eff_min_waves if enforce_campaign_floor else 0,
         "total_active_gpu_hours": round(total_active_gpu_hours, 3),
+        "wall_elapsed_hours": round(wall_elapsed_hours, 3) if wall_elapsed_hours is not None else None,
+        "gpu_hours_tamper_suspected": gpu_hours_tamper_suspected,
+        "logged_kill_waves": logged_kill_waves,
         "min_gpu_hours_required": eff_min_gpu_hrs if enforce_campaign_floor else 0.0,
         "campaign_floor_met": campaign_floor_met,
         "min_speedup_x": min_speedup_x,
@@ -1236,6 +1495,9 @@ def record_wave(workdir: Path, entry: Dict[str, Any]) -> Path:
     category = entry.get("category")
     if category is not None and category not in ALLOWED_CATEGORIES:
         raise ValueError(f"Invalid category {category!r}; must be one of {sorted(ALLOWED_CATEGORIES)}.")
+    regime = entry.get("regime")
+    if regime is not None and str(regime).strip().lower() not in ALLOWED_REGIMES:
+        raise ValueError(f"Invalid regime {regime!r}; must be one of {sorted(ALLOWED_REGIMES)}.")
 
     existing = load_ledger(workdir)
     wid = str(entry.get("wave_id", "")).strip()
@@ -1332,6 +1594,15 @@ def cmd_check_wave(args: argparse.Namespace) -> int:
     )
     if ok:
         print(f"[WAVE AUTHORIZED] '{args.wave}' cleared Phase 0/1, route & kill-test gates.")
+        sat_w = evaluate_saturation(load_ledger(args.workdir), route_decision=load_route_decision(args.workdir))
+        if sat_w.get("regime_imbalance_alert"):
+            print(
+                f"[REGIME IMBALANCE WARN] {sat_w['regime_imbalance_alert']} — "
+                f"decode_waves={sat_w['decode_waves_completed']}/{sat_w['min_decode_waves_required']}, "
+                f"prefill_waves={sat_w['prefill_waves_completed']}/{sat_w['min_prefill_waves_required']}. "
+                "Switch next wave to the lagging regime!",
+                file=sys.stderr,
+            )
         return 0
     print(f"[WAVE BLOCKED] '{args.wave}' cannot start:", file=sys.stderr)
     for err in errors:
@@ -1377,6 +1648,12 @@ def cmd_record_wave(args: argparse.Namespace) -> int:
 
 def cmd_check_stop(args: argparse.Namespace) -> int:
     entries = load_ledger(args.workdir)
+    chain_ok, chain_errors = verify_ledger_chain(entries)
+    if not chain_ok:
+        print("[LEDGER TAMPERED] Hash-chain verification failed:", file=sys.stderr)
+        for err in chain_errors:
+            print(f"  - {err}", file=sys.stderr)
+        return 1
     route = load_route_decision(args.workdir)
     # Clamp floors so CLI cannot silently zero out campaign commitments
     eff_min_waves = max(DEFAULT_MIN_WAVES, int(args.min_waves))
@@ -1411,6 +1688,7 @@ def cmd_check_route(args: argparse.Namespace) -> int:
         is_moe=phys["is_moe"],
         expert_count=phys["expert_count"],
         expert_used_count=phys["expert_used_count"],
+        moe_routed_weight_gb_b1=phys.get("routed_expert_weight_gb_b1", 0.0),
     )
     res["best_opcode"] = phys["best_opcode"]
     res["precision_mode"] = args.precision_mode
@@ -1458,7 +1736,7 @@ def cmd_check_target(args: argparse.Namespace) -> int:
 
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Inference Doctor w/X-Ray v1.1.0 hardened state-machine & quality gate CLI."
+        description="Inference Doctor w/X-Ray v1.4.0 hardened state-machine & quality gate CLI."
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
