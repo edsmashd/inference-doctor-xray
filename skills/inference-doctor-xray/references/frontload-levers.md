@@ -49,8 +49,10 @@ Do NOT optimize timidly. Treat every campaign as an ambitious multi-turn enginee
 
 Before spending hours training a drafter from scratch or writing a custom C++/HIP/CUDA engine, run a 5-minute recon sweep:
 
-1. **Pre-Trained Speculative Drafters (Biggest Day-1 Shortcut):**
-   - Check Hugging Face & model cards for official or community pre-trained **DFlash-2**, **EAGLE-3**, **Medusa**, or native **MTP** heads. Starting from a drafter trained on billions of tokens jumps straight to `2.5×–4×` decode on Day 1 instead of spending hours training on `<1M` tokens from scratch!
+1. **Pre-Trained Speculative Drafters — Drafter Shootout Rule (Biggest Day-1 Shortcut):**
+   - Check Hugging Face & model cards for ALL official or community pre-trained **DFlash-2**, **EAGLE-3**, **Medusa**, or native **MTP** heads.
+   - **Never default to a `LowVRAM` / `IQ2` / `Q3` drafter when `free_vram_gib >= 4.0`!** Run a 5-minute shootout measuring `E[C]` vs `draft_ms` and pick the highest net **`E[C] / step_ms`** drafter.
+   - **Verify-Saturated → Attack `E[C]` Rule:** Once target `verify_ms` reaches **`>= 80%` of the pure weight-read DRAM floor** while normal-domain `E[C] < 3.0`, STOP micro-tuning target verify GEMVs and pivot directly to drafter capacity/distillation, pruned draft LM head (`d2t`/`t2d`), or tree verification!
 2. **Existing Fast Engine Backends & Upstream PRs:**
    - Inspect current `vLLM`, `SGLang`, `llama.cpp`, `ExLlamaV3`, and vendor forks (`ROCm`, `oneDNN`, `CUTLASS`, `FlashAttention`) for native support of your target architecture, quant format, and speculative drafter.
 3. **Hardware-Native Quant Formats:**

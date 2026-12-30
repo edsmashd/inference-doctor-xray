@@ -67,9 +67,172 @@ PRECISION_COMPAT_BY_MODE = {
     "bf16_lossless": {"bf16", "f16", "wmma_bf16", "wmma_f16", "wmma_fp16"},
     "f16_lossless": {"f16", "bf16", "wmma_f16", "wmma_fp16", "wmma_bf16"},
     "fp8": {"fp8", "wmma_fp8", "bf16", "f16", "wmma_f16", "wmma_bf16"},
-    "int4_quant": {"iu8", "iu4", "fp8", "wmma_iu8", "wmma_iu4", "wmma_fp8", "bf16", "f16", "wmma_fp16"},
+    # Separate W4A8 (iu8/fp8 activations — lossless/near-lossless) from W4A4 (iu4 activations — lossy!)
+    "int4_quant": {"iu8", "fp8", "wmma_iu8", "wmma_fp8", "bf16", "f16", "wmma_fp16"},
+    "int4_w4a8": {"iu8", "fp8", "wmma_iu8", "wmma_fp8", "bf16", "f16", "wmma_fp16"},
+    "int4_w4a4_lossy": {"iu4", "wmma_iu4", "iu8", "fp8", "wmma_iu8", "wmma_fp8", "bf16", "f16", "wmma_fp16"},
     "int8_quant": {"iu8", "fp8", "wmma_iu8", "wmma_fp8", "bf16", "f16", "wmma_fp16"},
 }
+REQUIRED_AUDIT_PILLARS = {
+    "decode_kernel",
+    "prefill_compute",
+    "drafter_asset",
+    "spec_geometry",
+    "kv_serving",
+}
+ALPHA_CONVERGENCE_PCT = 5.0
+MAX_FINAL_SQUEEZE_ROUNDS = 6
+MAX_CONSECUTIVE_ZERO_GAIN_ROUNDS = 2
+
+
+def _validate_final_squeeze_receipt(
+    entry: Dict[str, Any],
+    *,
+    lagging_regime: Optional[str] = None,
+) -> Tuple[bool, str, str]:
+    """Validate an independent 5-pillar Final Squeeze adversarial audit receipt (v1.3.0).
+
+    Enforces:
+      - >= 1 distinct non-'self' independent auditor ID
+      - ALL 5 orthogonal pillars ('decode_kernel', 'prefill_compute', 'drafter_asset',
+        'spec_geometry', 'kv_serving')
+      - Separate finite non-negative `estimated_remaining_alpha_decode_pct` AND
+        `estimated_remaining_alpha_prefill_pct` (max < 5.0% for clean convergence!)
+      - When `lagging_regime` is set ('prefill' or 'decode'), requires >= 1 failed
+        kill-test STRICTLY inside that lagging regime before empirical escape passes!
+    """
+    rcpt = entry.get("blind_council_exhausted_receipt")
+    if not isinstance(rcpt, dict):
+        return False, "missing", "No blind_council_exhausted_receipt provided."
+
+    doc = str(rcpt.get("council_doc", "") or "").strip()
+    if not doc:
+        return False, "invalid", "blind_council_exhausted_receipt missing non-empty council_doc."
+
+    worker_id = str(entry.get("worker_id", "") or "").strip().lower()
+    raw_ids = rcpt.get("independent_auditor_ids")
+    if not isinstance(raw_ids, list) or not raw_ids:
+        return (
+            False,
+            "self_signed_rejected",
+            "blind_council_exhausted_receipt rejected: missing non-empty independent_auditor_ids (self-signed audits are forbidden!).",
+        )
+    valid_ids = {
+        str(x).strip()
+        for x in raw_ids
+        if str(x).strip() and str(x).strip().lower() not in {"self", "worker", "me", worker_id}
+    }
+    if not valid_ids:
+        return (
+            False,
+            "self_signed_rejected",
+            "blind_council_exhausted_receipt rejected: independent_auditor_ids cannot be 'self' or the worker_id.",
+        )
+
+    raw_pillars = rcpt.get("audited_pillars")
+    pillars = {str(p).strip().lower() for p in raw_pillars} if isinstance(raw_pillars, list) else set()
+    missing_pillars = sorted(REQUIRED_AUDIT_PILLARS - pillars)
+    if missing_pillars:
+        return (
+            False,
+            "missing_pillars",
+            f"blind_council_exhausted_receipt rejected: missing required pillar(s) {missing_pillars} "
+            f"(must cover all 5: {sorted(REQUIRED_AUDIT_PILLARS)}).",
+        )
+
+    verdict = str(rcpt.get("auditor_verdict", "") or "").strip().upper()
+    if verdict not in {"EXHAUSTED", "CONTINUE"}:
+        return (
+            False,
+            "invalid_verdict",
+            f"blind_council_exhausted_receipt rejected: auditor_verdict must be 'EXHAUSTED' or 'CONTINUE' (got {verdict!r}).",
+        )
+
+    if (
+        "estimated_remaining_alpha_decode_pct" not in rcpt
+        or rcpt["estimated_remaining_alpha_decode_pct"] is None
+        or "estimated_remaining_alpha_prefill_pct" not in rcpt
+        or rcpt["estimated_remaining_alpha_prefill_pct"] is None
+    ):
+        return (
+            False,
+            "missing_split_alpha_estimate",
+            "blind_council_exhausted_receipt rejected (v1.3.0): MUST provide BOTH "
+            "estimated_remaining_alpha_decode_pct AND estimated_remaining_alpha_prefill_pct "
+            "(single scalar cannot hide a lagging regime!).",
+        )
+    try:
+        alpha_dec = _require_finite_nonneg(rcpt["estimated_remaining_alpha_decode_pct"], "estimated_remaining_alpha_decode_pct")
+        alpha_pf = _require_finite_nonneg(rcpt["estimated_remaining_alpha_prefill_pct"], "estimated_remaining_alpha_prefill_pct")
+    except ValueError as exc:
+        return False, "invalid_alpha_estimate", f"blind_council_exhausted_receipt rejected: {exc}"
+
+    max_alpha = max(alpha_dec, alpha_pf)
+    audit_round = int(rcpt.get("audit_round", 0) or 0)
+    failed_kt = int(rcpt.get("failed_killtests", 0) or 0)
+    zero_gain_rounds = int(rcpt.get("consecutive_zero_gain_audit_rounds", 0) or 0)
+    by_reg = rcpt.get("failed_killtests_by_regime") or {}
+    if audit_round < 1:
+        return False, "invalid_round", "blind_council_exhausted_receipt rejected: audit_round must be >= 1."
+
+    # Enforce lagging-regime kill-test proof so 4 decode kill-tests cannot sign off lagging prefill!
+    if lagging_regime in ("prefill", "decode"):
+        lag_kt = int(by_reg.get(lagging_regime, 0) or 0) if isinstance(by_reg, dict) else 0
+        if lag_kt < 1:
+            return (
+                False,
+                "lagging_regime_untested",
+                f"blind_council_exhausted_receipt rejected: lagging_regime='{lagging_regime}' has "
+                f"failed_killtests_by_regime['{lagging_regime}']={lag_kt} (< 1). "
+                f"Run at least 1 real kill-test strictly inside '{lagging_regime}' before graduating!",
+            )
+
+    # Empirical anti-infinite-loop escape hatches (prevent fantasy auditors from looping forever)
+    empirical_escape = (
+        (zero_gain_rounds >= MAX_CONSECUTIVE_ZERO_GAIN_ROUNDS and failed_kt >= 2)
+        or (audit_round >= MAX_FINAL_SQUEEZE_ROUNDS and failed_kt >= 2)
+    )
+    if empirical_escape:
+        return (
+            True,
+            "empirical_exhaustion_escape",
+            f"Independent 5-pillar Final Squeeze empirical escape triggered (round {audit_round}, "
+            f"zero_gain_rounds={zero_gain_rounds}, failed_killtests={failed_kt}, "
+            f"alpha_dec={alpha_dec:.1f}%, alpha_pf={alpha_pf:.1f}%).",
+        )
+
+    if max_alpha >= ALPHA_CONVERGENCE_PCT:
+        return (
+            False,
+            "alpha_remaining_too_high",
+            f"Independent 5-pillar Final Squeeze Audit (round {audit_round}) estimates "
+            f"alpha_decode={alpha_dec:.1f}%, alpha_prefill={alpha_pf:.1f}% "
+            f"(max {max_alpha:.1f}% >= {ALPHA_CONVERGENCE_PCT:.1f}% threshold) — "
+            "graduation DENIED; execute 15-min kill-tests on the lagging regime and re-audit!",
+        )
+
+    if verdict == "CONTINUE":
+        return (
+            False,
+            "continue_required",
+            f"Independent 5-pillar Final Squeeze Audit (round {audit_round}) returned "
+            "verdict='CONTINUE' — graduation DENIED; execute 15-min kill-tests on the auditor's top levers!",
+        )
+
+    if failed_kt < 1:
+        return (
+            False,
+            "missing_killtests",
+            "blind_council_exhausted_receipt rejected: failed_killtests must be >= 1.",
+        )
+
+    return (
+        True,
+        "alpha_converged_verified",
+        f"Independent 5-pillar Final Squeeze Audit converged ({len(valid_ids)} auditor(s), round {audit_round}, "
+        f"verdict={verdict}, alpha_dec={alpha_dec:.1f}%, alpha_pf={alpha_pf:.1f}% < {ALPHA_CONVERGENCE_PCT:.1f}%, "
+        f"failed_killtests={failed_kt}).",
+    )
 
 
 def _sha256_file_prefix(path: Path, max_bytes: int = 8 * 1024 * 1024) -> str:
@@ -610,6 +773,23 @@ def validate_accounting(
             f"(got runs_confirmed={runs_confirmed})."
         )
 
+    # v1.3.0: Mandatory dual-temperature reporting (greedy T=0.0 AND stochastic T=1.0) on certification waves
+    if bool(metrics.get("is_certification_wave", False)):
+        has_greedy = (
+            temp_f == 0.0
+            or float(metrics.get("greedy_normal_geomean_tps", 0.0) or 0.0) > 0.0
+            or float(metrics.get("greedy_t0_tps", 0.0) or 0.0) > 0.0
+        )
+        has_stoch_t1 = (
+            (temp_f >= 0.99 and runs_confirmed >= 2)
+            or float(metrics.get("stochastic_t1_normal_geomean_tps", 0.0) or 0.0) > 0.0
+        )
+        if not (has_greedy and has_stoch_t1):
+            errors.append(
+                "Gate P0 (v1.3.0 dual-temp) failed: certification waves MUST report BOTH greedy (T=0.0) "
+                "AND stochastic (T=1.0, >= 2 cold repeats) normal geomean throughput!"
+            )
+
     return len(errors) == 0, errors
 
 
@@ -621,22 +801,33 @@ def evaluate_saturation(
     min_gpu_hours: float = DEFAULT_MIN_ACTIVE_GPU_HOURS,
     enforce_campaign_floor: bool = True,
     route_decision: Optional[Dict[str, Any]] = None,
+    require_independent_final_squeeze: bool = True,
 ) -> Dict[str, Any]:
-    """Hardened v1.1.0 saturation evaluator:
+    """Hardened v1.2.0 saturation evaluator:
       - STRICTLY aggregates metrics & `custom_engine_built` from `KEEP` entries only
         (never `KILL` / `DEFER` / arbitrary strings).
+      - Locks certified CCS/speedup to the canonical `BASE` `bench_suite_id` when set,
+        so short smoke probes never contaminate full-suite figures.
       - Pareto-consistent split-regime CCS: evaluates `min(ccs_decode, ccs_prefill)` on
         a SINGLE `KEEP` config (never cross-wave max-mixing!).
       - Blocks stock graduation whenever `min CCS < 65%` and `custom_engine_built == False`.
       - Enforces mandatory campaign floors (`>= 12` waves / `>= 2.5` GPU hrs) unless
         dual-regime `min CCS >= 85%` saturation is reached on a single `KEEP` config.
-      - Provides 2 auditable anti-deadlock escape hatches (`custom_pivot_veto`,
-        `blind_council_exhausted_receipt`).
+      - Below `85%` dual-regime CCS, requires a valid INDEPENDENT 4-pillar Final Squeeze
+        adversarial audit receipt (rejects self-signed audits!) before graduating.
     """
     valid_entries = [e for e in entries if e.get("decision") in ALLOWED_DECISIONS]
+    base_entries = [e for e in valid_entries if e.get("decision") == "BASE"]
     keep_entries = [e for e in valid_entries if e.get("decision") == "KEEP"]
     non_base_entries = [e for e in valid_entries if e.get("decision") != "BASE"]
     waves_completed = len(non_base_entries)
+
+    base_suite_id: Optional[str] = None
+    for be in base_entries:
+        sid = str(be.get("bench_suite_id", "") or "").strip()
+        if sid:
+            base_suite_id = sid
+            break
 
     # Trust `already_opt` ONLY from route_decision (measured >= 75%) or explicit caller kwarg
     route_min_ccs = float(route_decision["min_ccs_pct"]) if (route_decision and route_decision.get("min_ccs_pct") is not None) else None
@@ -651,6 +842,7 @@ def evaluate_saturation(
             total_active_gpu_hours += hrs
 
     # Compute Pareto-consistent single-config snapshot from KEEP entries ONLY
+    # (locked to canonical `base_suite_id` when BASE declared one)
     custom_engine_built = False
     best_keep_pair_min_ccs: Optional[float] = None
     best_keep_ccs_decode: Optional[float] = None
@@ -668,6 +860,11 @@ def evaluate_saturation(
         pin = float(m.get("dram_pin_pct", 0.0) or 0.0)
         if math.isfinite(pin):
             best_keep_dram_pin = max(best_keep_dram_pin, pin)
+
+        if base_suite_id:
+            entry_sid = str(e.get("bench_suite_id", "") or "").strip()
+            if entry_sid != base_suite_id:
+                continue
 
         dec_ccs = float(m["ccs_decode_pct"]) if m.get("ccs_decode_pct") is not None else None
         pref_ccs = float(m["ccs_prefill_pct"]) if m.get("ccs_prefill_pct") is not None else None
@@ -704,6 +901,21 @@ def evaluate_saturation(
             if math.isfinite(dt_x) and dt_x >= (1.0 if already_opt else min_speedup_x):
                 latest_dynamic_target_x = dt_x
 
+    # Detect lagging regime so a maxed-out regime (>=85%) cannot sign off an under-optimized one (<80%)
+    lagging_regime: Optional[str] = None
+    if (
+        best_keep_ccs_prefill is not None
+        and best_keep_ccs_prefill < 80.0
+        and (best_keep_ccs_decode is None or best_keep_ccs_decode >= 85.0)
+    ):
+        lagging_regime = "prefill"
+    elif (
+        best_keep_ccs_decode is not None
+        and best_keep_ccs_decode < 80.0
+        and (best_keep_ccs_prefill is None or best_keep_ccs_prefill >= 85.0)
+    ):
+        lagging_regime = "decode"
+
     # Auditable anti-deadlock escape hatches
     veto_ok = any(
         isinstance(e.get("custom_pivot_veto"), dict)
@@ -711,12 +923,18 @@ def evaluate_saturation(
         and float(e["custom_pivot_veto"].get("amdahl_upside_x", 9.9)) < 1.25
         for e in non_base_entries
     )
-    council_exhausted_ok = any(
-        isinstance(e.get("blind_council_exhausted_receipt"), dict)
-        and bool(e["blind_council_exhausted_receipt"].get("council_doc"))
-        and int(e["blind_council_exhausted_receipt"].get("failed_killtests", 0) or 0) >= 1
-        and int(e.get("remaining_clear_paths", 1) or 0) == 0
-        for e in non_base_entries[-2:]
+    final_squeeze_passed = False
+    final_squeeze_status = "not_submitted"
+    final_squeeze_reason = ""
+    for e in reversed(non_base_entries[-3:]):
+        if "blind_council_exhausted_receipt" in e:
+            ok_fs, st_fs, rsn_fs = _validate_final_squeeze_receipt(e, lagging_regime=lagging_regime)
+            final_squeeze_passed = ok_fs
+            final_squeeze_status = st_fs
+            final_squeeze_reason = rsn_fs
+            break
+    council_exhausted_ok = final_squeeze_passed and (
+        int(non_base_entries[-1].get("remaining_clear_paths", 1) or 0) == 0 if non_base_entries else False
     )
 
     remaining_clear_paths = (
@@ -764,6 +982,14 @@ def evaluate_saturation(
     pivot_required = False
     reasons: List[str] = []
     should_stop = False
+
+    # Independent 4-pillar Final Squeeze Audit required below 85% dual-regime CCS
+    final_squeeze_required = (
+        require_independent_final_squeeze
+        and not ccs_saturated
+        and not veto_ok
+        and (best_keep_pair_min_ccs is not None and best_keep_pair_min_ccs < CCS_SATURATED_PCT)
+    )
 
     # Priority 1: True single-config dual-regime >= 85% saturation bypass (never forces busywork!)
     if ccs_saturated and remaining_clear_paths == 0 and (already_opt or target_3x_met or best_keep_speedup_x is None):
@@ -828,14 +1054,26 @@ def evaluate_saturation(
         elif council_exhausted_ok and (custom_engine_built or best_keep_pair_min_ccs is None or best_keep_pair_min_ccs >= CUSTOM_PIVOT_CCS_PCT):
             should_stop = True
             breaker_tripped = "blind_council_exhausted"
-            reasons.append("Graduated via post-floor blind_council_exhausted_receipt (all kill-tests exhausted, 0 clear paths).")
+            reasons.append(final_squeeze_reason or "Graduated via independent 4-pillar Final Squeeze audit.")
+        # Priority 4: Mandatory Independent 4-Pillar Final Squeeze Gate below 85% CCS
+        elif final_squeeze_required and not final_squeeze_passed:
+            should_stop = False
+            pivot_required = True
+            breaker_tripped = "independent_final_squeeze_required"
+            reasons.append(
+                f"FINAL SQUEEZE BLOCK: min CCS={best_keep_pair_min_ccs:.1f}% < {CCS_SATURATED_PCT:.0f}% — "
+                "graduation requires an INDEPENDENT 4-pillar adversarial audit "
+                f"(pillars={sorted(REQUIRED_AUDIT_PILLARS)}, non-self independent_auditor_ids, verdict='EXHAUSTED')."
+            )
+            if final_squeeze_reason:
+                reasons.append(final_squeeze_reason)
         elif b3_ready and not b1_ready:
             breaker_tripped = "plateau_blind_council_pivot"
             pivot_required = True
             should_stop = False
             reasons.append(
                 "Breaker 3 tripped (plateau_blind_council_pivot): freeze coding and run a 10-min Blind Council "
-                "paradigm audit (or attach blind_council_exhausted_receipt post-floor if genuinely maxed)!"
+                "paradigm audit (or attach verified independent 4-pillar Final Squeeze receipt post-floor)!"
             )
         elif b1_ready:
             breaker_tripped = "diminishing_returns_velocity"
@@ -855,7 +1093,7 @@ def evaluate_saturation(
             should_stop = False
             reasons.append(
                 f"min CCS={best_keep_pair_min_ccs:.1f}% < {CUSTOM_PIVOT_CCS_PCT:.0f}% (UNDER_OPTIMIZED) — "
-                "do NOT stop; attack structural step-functions or log blind_council_exhausted_receipt!"
+                "do NOT stop; attack structural step-functions or log verified independent 4-pillar Final Squeeze audit!"
             )
         elif remaining_clear_paths > 0:
             should_stop = False
@@ -881,6 +1119,7 @@ def evaluate_saturation(
 
     return {
         "should_stop": should_stop,
+        "base_suite_id": base_suite_id,
         "max_dram_pin_pct": best_keep_dram_pin,
         "best_avg_speedup_vs_base_x": round(best_keep_speedup_x, 3) if best_keep_speedup_x is not None else None,
         "best_ccs_pct": round(best_keep_ccs_display, 2) if best_keep_ccs_display is not None else None,
@@ -889,6 +1128,10 @@ def evaluate_saturation(
         "best_min_ccs_pct": round(best_keep_pair_min_ccs, 2) if best_keep_pair_min_ccs is not None else None,
         "custom_engine_built": custom_engine_built,
         "custom_engine_pivot_required": custom_engine_pivot_required,
+        "final_squeeze_required": final_squeeze_required,
+        "final_squeeze_passed": final_squeeze_passed,
+        "final_squeeze_status": final_squeeze_status,
+        "lagging_regime": lagging_regime,
         "waves_completed": waves_completed,
         "min_waves_required": eff_min_waves if enforce_campaign_floor else 0,
         "total_active_gpu_hours": round(total_active_gpu_hours, 3),

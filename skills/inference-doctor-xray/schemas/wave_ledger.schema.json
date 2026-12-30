@@ -37,8 +37,35 @@
     "elf_sgpr_spills": { "type": "integer", "minimum": 0 },
     "elf_priv_bytes": { "type": "integer", "minimum": 0 },
     "remaining_clear_paths": { "type": "integer", "minimum": 0 },
+    "bench_suite_id": { "type": "string" },
+    "worker_id": { "type": "string" },
     "custom_engine_built": { "type": "boolean" },
     "engine_name": { "type": "string" },
+    "blind_council_exhausted_receipt": {
+      "type": "object",
+      "required": ["council_doc", "independent_auditor_ids", "audited_pillars", "auditor_verdict", "estimated_remaining_alpha_decode_pct", "estimated_remaining_alpha_prefill_pct", "audit_round", "failed_killtests"],
+      "properties": {
+        "council_doc": { "type": "string", "minLength": 1 },
+        "independent_auditor_ids": { "type": "array", "minItems": 1, "items": { "type": "string", "minLength": 1 } },
+        "audited_pillars": {
+          "type": "array",
+          "items": { "type": "string", "enum": ["decode_kernel", "prefill_compute", "drafter_asset", "spec_geometry", "kv_serving"] }
+        },
+        "auditor_verdict": { "type": "string", "enum": ["EXHAUSTED", "CONTINUE"] },
+        "estimated_remaining_alpha_decode_pct": { "type": "number", "minimum": 0 },
+        "estimated_remaining_alpha_prefill_pct": { "type": "number", "minimum": 0 },
+        "failed_killtests_by_regime": {
+          "type": "object",
+          "properties": {
+            "decode": { "type": "integer", "minimum": 0 },
+            "prefill": { "type": "integer", "minimum": 0 }
+          }
+        },
+        "audit_round": { "type": "integer", "minimum": 1 },
+        "consecutive_zero_gain_audit_rounds": { "type": "integer", "minimum": 0 },
+        "failed_killtests": { "type": "integer", "minimum": 0 }
+      }
+    },
     "metrics": {
       "type": "object",
       "properties": {

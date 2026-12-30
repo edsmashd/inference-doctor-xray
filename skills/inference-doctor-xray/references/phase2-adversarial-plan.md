@@ -42,3 +42,14 @@ Before any multi-hour training, full GPTQ/AWQ build, or multi-file engine rewrit
 - **Kernel / Bit-Packing Idea:** `killtest_kernel_ab.py` compiles a standalone `.hsaco`/`.cubin` in ~2s, allocates `>500 MB` rotating buffers (`>> MALL`) filled from the real GGUF histogram, checks `max_abs_diff == 0.0` + `0` ELF spills, and measures true 52-layer `ms` delta.
 - **Drafter Tap / Architecture Idea:** 4–15 min Stage-1 probe (scale-matched zero-init adapter on frozen backbone, or target-cloned 1L AR with FP32 master weights) evaluated via frozen-KV `pos >= 264` rollout. Kill immediately if Stage 1 does not beat Step-0 baseline.
 - **Lossy Quant / KV / Arena Idea:** 3–10 min `1K/4K` KLD + 15-prompt cold decode `mtp` check. Kill immediately if `mean KLD >= 0.015` or `mtp` drop cancels byte savings.
+
+## 4. Mandatory Independent 5-Pillar Final Squeeze Audit (`v1.3.0`, Zero Self-Signing)
+Whenever a run attempts to graduate with `min(CCS_decode, CCS_prefill) < 85%`, **`hillclimb_gate.py check-stop` rejects self-written exhaustion documents.** Spawn `>= 1–2` genuinely independent blinded auditor subagents:
+- **Evidence-Only Packet:** Supply ONLY `silicon_truth.json`, `model_xray.json`, `route_decision.json`, per-op `ms` stage breakdowns, free VRAM, and numeric `waves_ledger.jsonl` metrics — **strip all self-written exhaustion excuses!**
+- **Mandatory 5-Pillar Coverage (all 5 must appear in `audited_pillars`):**
+  1. `decode_kernel` — verify DRAM pin %, fusion/launch waste, register spills, attention/KV bandwidth.
+  2. `prefill_compute` — **explicitly audit (a) in-register fused dequant WMMA vs intermediate scratch-dequant (`W4 -> FP8/FP16 scratch -> GEMM`), (b) power-of-2 row-stride cache-set aliasing (`K = 4096, 8192, ...`), and (c) `W4A8` vs `W4A4` TOPS % separately!**
+  3. `drafter_asset` — did the run settle for a compressed/weak drafter with free VRAM? Would a higher-precision public drafter or 15-min distilled/1L-scratch drafter raise `E[C]`?
+  4. `spec_geometry` — tree verification (`B_tree << B_ridge`), pruned draft LM head (`d2t`/`t2d`), optimal draft quant/length.
+  5. `kv_serving` — FP8/INT8 KV, prefix caching (`cached_tokens > 0`), chunk/batch sizing.
+- **Verdict Protocol (Split Decode + Prefill `< 5.0%` Alpha-Convergence Loop):** Every audit MUST report finite **`estimated_remaining_alpha_decode_pct` AND `estimated_remaining_alpha_prefill_pct`** separately (plus `failed_killtests_by_regime: {"decode": N, "prefill": M}`). If either regime is `>= 5.0%` or `auditor_verdict == "CONTINUE"`, graduation is **DENIED**! Whenever one regime lags (`< 80%` CCS while the other is `>= 85%`), empirical escape is **blocked** until `failed_killtests_by_regime[lagging_regime] >= 1`!

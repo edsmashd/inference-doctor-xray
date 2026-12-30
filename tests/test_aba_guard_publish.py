@@ -228,13 +228,14 @@ class TestAbaGuardPublish(unittest.TestCase):
         self.assertAlmostEqual(split_bad["best_min_ccs_pct"], 32.0, places=1)
 
     def test_circuit_breakers_diminishing_returns_and_plateau_pivot(self) -> None:
-        # Breaker 1: 2 consecutive KEEP waves < +3% at CCS >= 75% (post-floor)
+        # Breaker 1: 2 consecutive KEEP waves < +3% at CCS >= 75% (post-floor, after Final Squeeze cleared)
         b1 = hg.evaluate_saturation(
             [
                 {"wave_id": "w08", "category": "kernel", "decision": "KEEP", "metrics": {"wave_gain_pct": 2.1, "ccs_pct": 78.0}},
                 {"wave_id": "w09", "category": "cache", "decision": "KEEP", "metrics": {"wave_gain_pct": 1.4, "ccs_pct": 79.0}},
             ],
             enforce_campaign_floor=False,
+            require_independent_final_squeeze=False,
         )
         self.assertTrue(b1["should_stop"])
         self.assertEqual(b1["breaker_tripped"], "diminishing_returns_velocity")
@@ -262,6 +263,7 @@ class TestAbaGuardPublish(unittest.TestCase):
                 {"wave_id": "w09", "category": "d", "decision": "KILL", "metrics": {"wave_gain_pct": 0.0, "ccs_pct": 62.0}},
             ],
             enforce_campaign_floor=False,
+            require_independent_final_squeeze=False,
         )
         self.assertFalse(b3["should_stop"])
         self.assertTrue(b3["pivot_required"])
@@ -414,6 +416,141 @@ class TestAbaGuardPublish(unittest.TestCase):
             hg.record_wave(wd, {"wave_id": "w01", "category": "kernel", "decision": "KILL", "timestamp_utc": "2026-12-29T00:00:00Z"})
             with self.assertRaises(ValueError):
                 hg.record_wave(wd, {"wave_id": "w01", "category": "kernel", "decision": "KILL", "timestamp_utc": "2026-12-29T00:01:00Z"})
+
+    def test_v130_five_pillar_lagging_regime_dual_temp_and_w4a8(self) -> None:
+        base = {"wave_id": "w00", "category": "runtime", "decision": "BASE", "bench_suite_id": "suite_22"}
+        keep_lag_pf = {
+            "wave_id": "w01",
+            "category": "engine",
+            "decision": "KEEP",
+            "bench_suite_id": "suite_22",
+            "custom_engine_built": True,
+            "remaining_clear_paths": 0,
+            "metrics": {"ccs_decode_pct": 95.0, "ccs_prefill_pct": 69.0, "wave_active_gpu_hours": 3.0},
+        }
+        # Smoke wave with high CCS MUST NOT contaminate suite_22!
+        smoke_hi = {
+            "wave_id": "w02",
+            "category": "kernel",
+            "decision": "KEEP",
+            "bench_suite_id": "smoke_4p",
+            "remaining_clear_paths": 0,
+            "metrics": {"ccs_decode_pct": 99.0, "ccs_prefill_pct": 99.0, "wave_active_gpu_hours": 0.1},
+        }
+        five = ["decode_kernel", "prefill_compute", "drafter_asset", "spec_geometry", "kv_serving"]
+
+        # 1. Self-signed -> BLOCKED!
+        self_signed = {
+            "wave_id": "w03",
+            "category": "engine",
+            "decision": "DEFER",
+            "worker_id": "worker-1",
+            "remaining_clear_paths": 0,
+            "blind_council_exhausted_receipt": {
+                "council_doc": "SELF_AUDIT.md",
+                "independent_auditor_ids": ["self"],
+                "audited_pillars": five,
+                "auditor_verdict": "EXHAUSTED",
+                "estimated_remaining_alpha_decode_pct": 2.0,
+                "estimated_remaining_alpha_prefill_pct": 2.0,
+                "audit_round": 1,
+                "failed_killtests": 3,
+                "failed_killtests_by_regime": {"decode": 2, "prefill": 1},
+            },
+            "metrics": {"wave_active_gpu_hours": 0.0},
+        }
+        res_bad = hg.evaluate_saturation([base, keep_lag_pf, smoke_hi, self_signed], enforce_campaign_floor=False)
+        self.assertFalse(res_bad["should_stop"])
+        self.assertEqual(res_bad["final_squeeze_status"], "self_signed_rejected")
+        self.assertEqual(res_bad["lagging_regime"], "prefill")
+        self.assertAlmostEqual(res_bad["best_ccs_prefill_pct"], 69.0, places=1)
+
+        # 2. Old 4-pillar kernel_isa receipt -> BLOCKED (missing decode_kernel & prefill_compute)!
+        old_4p = dict(self_signed)
+        old_4p["blind_council_exhausted_receipt"] = {
+            "council_doc": "OLD_4P.md",
+            "independent_auditor_ids": ["auditor-a"],
+            "audited_pillars": ["kernel_isa", "drafter_asset", "spec_geometry", "kv_serving"],
+            "auditor_verdict": "EXHAUSTED",
+            "estimated_remaining_alpha_decode_pct": 2.0,
+            "estimated_remaining_alpha_prefill_pct": 2.0,
+            "audit_round": 1,
+            "failed_killtests": 3,
+            "failed_killtests_by_regime": {"decode": 2, "prefill": 1},
+        }
+        res_4p = hg.evaluate_saturation([base, keep_lag_pf, old_4p], enforce_campaign_floor=False)
+        self.assertFalse(res_4p["should_stop"])
+        self.assertEqual(res_4p["final_squeeze_status"], "missing_pillars")
+
+        # 3. High prefill alpha (12%) masked by low decode alpha (2%) -> BLOCKED!
+        hi_pf = dict(self_signed)
+        hi_pf["blind_council_exhausted_receipt"] = {
+            "council_doc": "HI_PF.md",
+            "independent_auditor_ids": ["auditor-a", "auditor-b"],
+            "audited_pillars": five,
+            "auditor_verdict": "EXHAUSTED",
+            "estimated_remaining_alpha_decode_pct": 2.0,
+            "estimated_remaining_alpha_prefill_pct": 12.0,
+            "audit_round": 1,
+            "failed_killtests": 2,
+            "failed_killtests_by_regime": {"decode": 1, "prefill": 1},
+        }
+        res_hi = hg.evaluate_saturation([base, keep_lag_pf, hi_pf], enforce_campaign_floor=False)
+        self.assertFalse(res_hi["should_stop"])
+        self.assertEqual(res_hi["final_squeeze_status"], "alpha_remaining_too_high")
+
+        # 4. Lagging prefill with 4 decode kill-tests & 0 prefill kill-tests -> empirical escape BLOCKED!
+        no_pf_kt = dict(self_signed)
+        no_pf_kt["blind_council_exhausted_receipt"] = {
+            "council_doc": "NO_PF_KT.md",
+            "independent_auditor_ids": ["auditor-c", "auditor-d"],
+            "audited_pillars": five,
+            "auditor_verdict": "CONTINUE",
+            "estimated_remaining_alpha_decode_pct": 2.0,
+            "estimated_remaining_alpha_prefill_pct": 15.0,
+            "audit_round": 6,
+            "consecutive_zero_gain_audit_rounds": 2,
+            "failed_killtests": 4,
+            "failed_killtests_by_regime": {"decode": 4, "prefill": 0},
+        }
+        res_nopf = hg.evaluate_saturation([base, keep_lag_pf, no_pf_kt], enforce_campaign_floor=False)
+        self.assertFalse(res_nopf["should_stop"])
+        self.assertEqual(res_nopf["final_squeeze_status"], "lagging_regime_untested")
+
+        # 5. Adding >= 1 prefill kill-test -> empirical escape PASSES!
+        ok_esc = dict(self_signed)
+        ok_esc["blind_council_exhausted_receipt"] = dict(no_pf_kt["blind_council_exhausted_receipt"])
+        ok_esc["blind_council_exhausted_receipt"]["failed_killtests_by_regime"] = {"decode": 4, "prefill": 1}
+        res_esc = hg.evaluate_saturation([base, keep_lag_pf, ok_esc], enforce_campaign_floor=False)
+        self.assertTrue(res_esc["should_stop"])
+        self.assertEqual(res_esc["final_squeeze_status"], "empirical_exhaustion_escape")
+
+        # 6. Dual-temp certification: greedy-only blocked, greedy + T=1.0 passes!
+        bad_dt, _ = hg.validate_accounting(
+            {"is_certification_wave": True, "normal_code_tps": 130.0, "normal_prose_tps": 120.0, "normal_reasoning_tps": 150.0, "runs_confirmed": 2},
+            lossless_required=True,
+            kld=0.0,
+            elf_vgpr_spills=0,
+            stochastic_temp=0.0,
+        )
+        self.assertFalse(bad_dt)
+        ok_dt, _ = hg.validate_accounting(
+            {"is_certification_wave": True, "normal_code_tps": 130.0, "normal_prose_tps": 120.0, "normal_reasoning_tps": 150.0, "stochastic_t1_normal_geomean_tps": 105.0, "runs_confirmed": 2},
+            lossless_required=True,
+            kld=0.0,
+            elf_vgpr_spills=0,
+            stochastic_temp=0.0,
+        )
+        self.assertTrue(ok_dt)
+
+        # 7. W4A8 excludes lossy iu4; int4_w4a4_lossy explicitly includes iu4
+        comp = {"primary_opcode": "wmma_fp16", "sustained_tops": 155.0, "secondary_opcodes": {"iu8": 307.0, "fp8": 318.0, "iu4": 364.0}}
+        op_w4a8, tops_w4a8 = hg._select_compatible_tops(comp, precision_mode="auto", model_bpw=4.5)
+        self.assertEqual(op_w4a8, "fp8")
+        self.assertAlmostEqual(tops_w4a8, 318.0, places=1)
+        op_w4a4, tops_w4a4 = hg._select_compatible_tops(comp, precision_mode="int4_w4a4_lossy", model_bpw=4.5)
+        self.assertEqual(op_w4a4, "iu4")
+        self.assertAlmostEqual(tops_w4a4, 364.0, places=1)
 
 
 if __name__ == "__main__":

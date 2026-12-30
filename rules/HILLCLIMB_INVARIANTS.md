@@ -1,6 +1,6 @@
-# Inference Doctor w/X-Ray v1.1.0 — Standing Invariants
+# Inference Doctor w/X-Ray v1.3.0 — Standing Invariants
 
-When running **Inference Doctor w/X-Ray** (`inference-doctor-xray` v1.1.0) in an active optimization workspace, follow these non-negotiable rules:
+When running **Inference Doctor w/X-Ray** (`inference-doctor-xray` v1.3.0) in an active optimization workspace, follow these non-negotiable rules:
 
 1. **Zero Priors — Measure Silicon, Weights & `w00` Oracle First:** Never launch Wave 1 until `silicon_truth.json` (Phase 0 M1–M5 thermally-soaked bare-metal roofline), `model_xray.json` (Phase 1 byte-exact GGUF/repack/signal-flow X-Ray), and `w00_kld_ref.json` (unmodified golden reference logits) exist and match the active GPU driver and checkpoint SHA.
 2. **Immediate Custom-First Pivot (`check-route`, Minutes `15–20`):** Right after Phase 0 + 1 + `w00` + Phase 1.0 public drafter check, run `hillclimb_gate.py check-route`. If **`min(CCS_decode, CCS_prefill) < 65%`**, **STOP stock CLI flag tweaking immediately (max 2 stock waves solely for oracle/drafter verification)** and enter **Phase 2A: Custom Fused Bare-Metal Engine** (2A-1 zero-spill core kernel kill-tests -> 2A-2 full-layer parity lock -> 2A-3 drafter + GPU-resident sampling + prefix cache), locking onto `2×` native ISA opcodes (`iu8`/`fp8`) without detouring to `0.5×` FP16.
@@ -10,6 +10,9 @@ When running **Inference Doctor w/X-Ray** (`inference-doctor-xray` v1.1.0) in an
    - **Anti-Ceiling-Sandbagging:** `check-route` and `check-target --workdir` derive ceilings strictly from `silicon_truth.json` + `model_xray.json` (rejecting manual ceilings `< 85%` of the physics floor).
    - **Hard Stock-Graduation Block:** `check-stop` refuses graduation (`should_stop: false`) whenever `min CCS < 65%` and `custom_engine_built == false`, overriding Breaker 1, Breaker 2, and `remaining_clear_paths == 0`.
    - **True Saturation Bypass:** Graduate early ONLY when **`min(ccs_decode, ccs_prefill) >= 85%`** AND `remaining_clear_paths == 0` AND dynamic target is met.
+   - **Mandatory Repeated Independent 5-Pillar Final Squeeze Audits (Separate `< 5.0%` Decode & Prefill Alpha):** Self-signed exhaustion audits are **hard-blocked**. Below `85%` dual-regime CCS, spawn `>= 1–2` independent blinded auditors covering **ALL 5 pillars (`decode_kernel`, `prefill_compute`, `drafter_asset`, `spec_geometry`, `kv_serving`)**; repeat until **BOTH `estimated_remaining_alpha_decode_pct < 5.0%` AND `estimated_remaining_alpha_prefill_pct < 5.0%`** with `failed_killtests_by_regime[lagging_regime] >= 1`!
+   - **Mandatory Dual-Temperature Certification:** Certification waves (`is_certification_wave: true`) MUST report BOTH greedy (`T=0.0`) AND stochastic (`T=1.0`, `>= 2` cold repeats)!
+   - **Canonical `bench_suite_id` Lock & `W4A8`/`W4A4` Separation:** Certified CCS/speedup must match the `BASE` `bench_suite_id` (smoke tests never contaminate full-suite figures). Default 4-bit ceilings use `W4A8` (`iu8`/`fp8`); `iu4` requires explicit `int4_w4a4_lossy`.
 4. **Mandatory 5–15 Minute Kill-Test Law:** Never launch multi-hour drafter training, full-model GPTQ/AWQ requantization, or unverified multi-file rewrites without first logging a passing 5–15 minute standalone kill-test (`killtest_kernel_ab.py`, Stage-1 frozen-backbone probe, or 1K/4K KLD + `mtp` check).
 5. **Lossless First (`0.0000` KLD) & Zero-Spill ELF (`sp=0, priv=0`):** Exhaust `0.0000` KLD lossless wins before spending any quality budget (`<= 1.0 pp` paired drop cap). Every compiled kernel target must pass `check_elf_spills.py` with `0` VGPR/SGPR spills across 100% of production kernels.
 6. **Anti-Hallucination, Interleaved `A/B/A` & Honest Accounting:**
